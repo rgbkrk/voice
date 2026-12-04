@@ -68,3 +68,99 @@ pub fn resample_to_16khz(samples: &[f32], src_rate: u32) -> Vec<f32> {
     }
     out
 }
+
+/// Phase-continuous streaming resampler to 16 kHz mono.
+///
+/// Preserves fractional sample phase and boundary samples across arbitrarily
+/// sized mic chunks (e.g. 44.1 kHz or 48 kHz callbacks) so chunked VAD input
+/// has zero boundary clicks or timing drift.
+pub struct StreamingResampler16k {
+    src_rate: u32,
+    ratio: f64,
+    phase: f64,
+    carry: Vec<f32>,
+}
+
+impl StreamingResampler16k {
+    pub fn new(src_rate: u32) -> Self {
+        let rate = src_rate.max(1);
+        Self {
+            src_rate: rate,
+            ratio: rate as f64 / SILERO_SAMPLE_RATE as f64,
+            phase: 0.0,
+            carry: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if self.src_rate == SILERO_SAMPLE_RATE {
+            return samples.to_vec();
+        }
+
+        self.carry.extend_from_slice(samples);
+        if self.carry.len() < 2 {
+            return Vec::new();
+        }
+
+        let max_pos = (self.carry.len() - 1) as f64;
+        let mut out =
+            Vec::with_capacity(((max_pos - self.phase).max(0.0) / self.ratio) as usize + 1);
+        let mut pos = self.phase;
+        while pos < max_pos {
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let s0 = self.carry[idx];
+            let s1 = self.carry[idx + 1];
+            out.push(s0 + (s1 - s0) * frac);
+            pos += self.ratio;
+        }
+
+        let consumed = (pos.floor() as usize).min(self.carry.len().saturating_sub(1));
+        self.carry.drain(..consumed);
+        self.phase = pos - consumed as f64;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_resampler_matches_oneshot_without_drift_at_44k1_and_48k() {
+        for &src_rate in &[44_100u32, 48_000, 24_000, 16_000] {
+            let total = src_rate as usize; // 1 second
+            let input: Vec<f32> = (0..total)
+                .map(|i| (2.0 * std::f32::consts::PI * 330.0 * i as f32 / src_rate as f32).sin())
+                .collect();
+
+            let oneshot = resample_to_16khz(&input, src_rate);
+            let mut resampler = StreamingResampler16k::new(src_rate);
+            let mut streamed = Vec::new();
+            // Irregular chunk sizes (not multiples of 3 or 2) to stress phase continuity.
+            for chunk in input.chunks(513) {
+                streamed.extend(resampler.push(chunk));
+            }
+
+            let min_len = oneshot.len().min(streamed.len());
+            assert!(
+                (oneshot.len() as isize - streamed.len() as isize).abs() <= 2,
+                "length drift at {src_rate}Hz: oneshot={} streamed={}",
+                oneshot.len(),
+                streamed.len()
+            );
+            let max_diff = oneshot[..min_len]
+                .iter()
+                .zip(&streamed[..min_len])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "phase discontinuity at {src_rate}Hz: max_diff={max_diff}"
+            );
+        }
+    }
+}

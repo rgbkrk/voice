@@ -203,6 +203,12 @@ fn parse_f32_tensor_proto(buf: &[u8]) -> Result<Option<(String, RawTensor)>> {
             (4, 5) => float_data.push(f32::from_le_bytes(val.as_fixed32()?)),
             (4, 2) => {
                 let b = val.as_bytes()?;
+                if !b.len().is_multiple_of(4) {
+                    return Err(VadError::Model(format!(
+                        "corrupt packed float_data length {} for tensor '{name}'",
+                        b.len()
+                    )));
+                }
                 for chunk in b.chunks_exact(4) {
                     float_data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
@@ -237,6 +243,17 @@ fn parse_f32_tensor_proto(buf: &[u8]) -> Result<Option<(String, RawTensor)>> {
     } else {
         float_data
     };
+
+    let expected_elems = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| VadError::Model(format!("tensor '{name}' dims overflow: {dims:?}")))?;
+    if expected_elems != data.len() {
+        return Err(VadError::Model(format!(
+            "tensor '{name}' shape {dims:?} expects {expected_elems} floats, got {}",
+            data.len()
+        )));
+    }
 
     Ok(Some((name, RawTensor { dims, data })))
 }

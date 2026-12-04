@@ -152,7 +152,9 @@ struct SetSpeedParams {
 struct ListenParams {
     /// Maximum recording duration in milliseconds (default: 30000).
     max_duration_ms: Option<u64>,
-    /// Stop after this many ms of silence following speech (default: 2000).
+    /// Maximum silence ceiling in ms after speech before stopping (default: 2000).
+    /// With Smart Turn v3 active, completed turns stop earlier (~768 ms); unfinished
+    /// pauses stay open up to this ceiling.
     silence_timeout_ms: Option<u64>,
     /// Minimum amplitude threshold for voice activity detection (default: 0.01).
     /// The actual threshold is max(this, noise_floor × noise_multiplier).
@@ -477,6 +479,9 @@ fn handle_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> 
     }
 
     let stt_model = session.stt_model.as_mut().unwrap();
+    if let Some(detector) = session.vad_detector.as_mut() {
+        detector.set_pause_windows(750, silence_timeout);
+    }
     let vad_detector = session.vad_detector.as_mut();
 
     let started = Instant::now();

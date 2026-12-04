@@ -59,7 +59,7 @@ impl SileroVad {
     /// Load Silero VAD v5 from a local `.safetensors` file.
     pub fn from_safetensors(path: &Path) -> Result<Self> {
         let device = Device::Cpu;
-        // SAFETY: safetensors file is read-only and stays mapped only while tensors are copied/loaded.
+        // SAFETY: the safetensors file is read-only and not mutated externally while mapped.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], DType::F32, &device)? };
 
         let stft_conv = conv1d_no_bias(

@@ -746,6 +746,9 @@ fn voice_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
     }
 
     let stt_model = session.stt_model.as_mut().unwrap();
+    if let Some(detector) = session.vad_detector.as_mut() {
+        detector.set_pause_windows(750, silence_timeout);
+    }
     let vad_detector = session.vad_detector.as_mut();
 
     let started = Instant::now();

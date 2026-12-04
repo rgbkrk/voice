@@ -540,6 +540,7 @@ impl WarmMic {
         let max_dur = Duration::from_millis(max_duration_ms);
         let mut cursor = 0usize;
         let mut max_vad_prob = 0.0f32;
+        let mut resampler = voice_vad::StreamingResampler16k::new(self.sample_rate);
 
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
@@ -564,7 +565,7 @@ impl WarmMic {
             };
 
             if !new_samples.is_empty() {
-                let chunk_16k = voice_vad::resample_to_16khz(&new_samples, self.sample_rate);
+                let chunk_16k = resampler.push(&new_samples);
                 let action = detector
                     .push_samples_16khz(&chunk_16k)
                     .map_err(|e| format!("VAD inference error: {e}"))?;

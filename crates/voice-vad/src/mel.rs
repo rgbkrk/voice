@@ -132,7 +132,7 @@ impl SmartTurnMelExtractor {
 
         let mel = power.matmul(&self.mel_filters)?; // [800, 80]
         let mel = mel.clamp(MEL_FLOOR, f32::MAX)?;
-        let log_spec = (mel.log()? / f64::from(10.0f32.ln()))?; // log10
+        let log_spec = (mel.log()? / std::f64::consts::LN_10)?; // log10
 
         let max_val = log_spec
             .max(candle_core::D::Minus1)?

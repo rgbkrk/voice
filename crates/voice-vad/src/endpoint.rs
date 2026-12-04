@@ -4,6 +4,7 @@
 use crate::silero::{SileroVad, SILERO_FRAME_SAMPLES, SILERO_SAMPLE_RATE};
 use crate::smart_turn::{SmartTurnPrediction, SmartTurnV3, SMART_TURN_MAX_SAMPLES};
 use crate::Result;
+use std::collections::VecDeque;
 
 /// Tunable parameters for neural VAD + semantic turn detection.
 #[derive(Debug, Clone, Copy)]
@@ -99,7 +100,7 @@ pub struct TurnEndpointDetector<V: FrameVad, T: TurnClassifier> {
     turn: Option<T>,
     config: EndpointConfig,
     pending_16k: Vec<f32>,
-    rolling_16k: Vec<f32>,
+    rolling_16k: VecDeque<f32>,
     speech_started: bool,
     announced_speech: bool,
     consecutive_speech_frames: usize,
@@ -119,14 +120,22 @@ impl TurnEndpointDetector<SileroVad, SmartTurnV3> {
     }
 }
 
+fn normalize_config(mut config: EndpointConfig, has_turn_classifier: bool) -> EndpointConfig {
+    if has_turn_classifier && config.max_pause_ms < config.smart_turn_pause_ms {
+        config.smart_turn_pause_ms = config.max_pause_ms;
+    }
+    config
+}
+
 impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
     pub fn new(vad: V, turn: Option<T>, config: EndpointConfig) -> Self {
+        let config = normalize_config(config, turn.is_some());
         Self {
             vad,
             turn,
             config,
             pending_16k: Vec::with_capacity(SILERO_FRAME_SAMPLES * 2),
-            rolling_16k: Vec::with_capacity(SMART_TURN_MAX_SAMPLES),
+            rolling_16k: VecDeque::with_capacity(SMART_TURN_MAX_SAMPLES),
             speech_started: false,
             announced_speech: false,
             consecutive_speech_frames: 0,
@@ -136,6 +145,14 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
             last_vad_prob: 0.0,
             last_turn_prob: None,
         }
+    }
+
+    /// Update the pause thresholds on an existing detector (e.g. per-call
+    /// `silence_timeout_ms` in long-lived MCP / JSON-RPC sessions).
+    pub fn set_pause_windows(&mut self, smart_turn_pause_ms: u64, max_pause_ms: u64) {
+        self.config.smart_turn_pause_ms = smart_turn_pause_ms;
+        self.config.max_pause_ms = max_pause_ms;
+        self.config = normalize_config(self.config, self.turn.is_some());
     }
 
     pub fn vad_mut(&mut self) -> &mut V {
@@ -185,11 +202,12 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
             let prob = self.vad.score_frame(frame)?;
             self.last_vad_prob = prob;
 
-            // Keep trailing <= 8s of 16 kHz audio for Smart Turn v3 context.
-            self.rolling_16k.extend_from_slice(frame);
-            if self.rolling_16k.len() > SMART_TURN_MAX_SAMPLES {
-                let excess = self.rolling_16k.len() - SMART_TURN_MAX_SAMPLES;
-                self.rolling_16k.drain(..excess);
+            // Keep trailing <= 8s of 16 kHz audio for Smart Turn v3 context in an O(1) ring buffer.
+            for &sample in frame {
+                if self.rolling_16k.len() == SMART_TURN_MAX_SAMPLES {
+                    self.rolling_16k.pop_front();
+                }
+                self.rolling_16k.push_back(sample);
             }
 
             // Hysteresis speech state update.
@@ -224,15 +242,6 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
                 self.pause_frames += 1;
                 let pause_ms = self.pause_frames as u64 * frame_ms;
 
-                // Hard upper bound on pause silence.
-                if self.pause_frames >= max_pause_frames {
-                    self.pending_16k.drain(..offset);
-                    return Ok(EndpointAction::TurnComplete {
-                        pause_ms,
-                        turn_probability: self.last_turn_prob,
-                    });
-                }
-
                 // Semantic end-of-turn check via Smart Turn v3 once initial pause elapses.
                 if let Some(turn) = &self.turn {
                     if self.pause_frames == smart_turn_pause_frames
@@ -240,7 +249,8 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
                             && self.frames_since_turn_check >= recheck_frames)
                     {
                         self.frames_since_turn_check = 0;
-                        let pred = turn.classify_turn(&self.rolling_16k)?;
+                        let contiguous = self.rolling_16k.make_contiguous();
+                        let pred = turn.classify_turn(contiguous)?;
                         self.last_turn_prob = Some(pred.probability);
                         if pred.probability >= self.config.turn_complete_threshold {
                             self.pending_16k.drain(..offset);
@@ -252,6 +262,16 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
                     } else if self.pause_frames > smart_turn_pause_frames {
                         self.frames_since_turn_check += 1;
                     }
+                }
+
+                // Hard upper bound on pause silence (`turn_probability: None` distinguishes
+                // max-pause timeout from a positive Smart Turn completion verdict).
+                if self.pause_frames >= max_pause_frames {
+                    self.pending_16k.drain(..offset);
+                    return Ok(EndpointAction::TurnComplete {
+                        pause_ms,
+                        turn_probability: None,
+                    });
                 }
             }
         }
@@ -370,12 +390,52 @@ mod tests {
             "incomplete turn must hold mic open, got {action:?}"
         );
 
-        // Feeding remaining silence past max_pause_ms (2500 ms = 79 frames) eventually stops.
+        // Feeding remaining silence past max_pause_ms (2500 ms = 79 frames) eventually stops
+        // with `turn_probability: None` (distinguishing timeout from positive Smart Turn completion).
         let more_silence = vec![0.0f32; 60 * SILERO_FRAME_SAMPLES];
         let action = det.push_samples_16khz(&more_silence).unwrap();
         assert!(
-            matches!(action, EndpointAction::TurnComplete { .. }),
-            "must stop once max_pause_ms elapses, got {action:?}"
+            matches!(
+                action,
+                EndpointAction::TurnComplete {
+                    turn_probability: None,
+                    ..
+                }
+            ),
+            "must stop with turn_probability: None once max_pause_ms elapses, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn normalizes_when_max_pause_is_shorter_than_turn_pause() {
+        let mut probs = vec![0.9; 5];
+        probs.extend(vec![0.05; 15]);
+        let vad = ScriptedVad { probs, idx: 0 };
+        let turn = FixedTurn {
+            prob: 0.95,
+            calls: Cell::new(0),
+        };
+        let mut det = TurnEndpointDetector::new(
+            vad,
+            Some(turn),
+            EndpointConfig {
+                smart_turn_pause_ms: 750,
+                max_pause_ms: 400,
+                ..Default::default()
+            },
+        );
+
+        let audio = vec![0.0f32; 20 * SILERO_FRAME_SAMPLES];
+        let action = det.push_samples_16khz(&audio).unwrap();
+        assert!(
+            matches!(
+                action,
+                EndpointAction::TurnComplete {
+                    turn_probability: Some(p),
+                    ..
+                } if (p - 0.95).abs() < 1e-6
+            ),
+            "Smart Turn must still run when max_pause_ms <= smart_turn_pause_ms, got {action:?}"
         );
     }
 

@@ -58,102 +58,13 @@ pub struct WhisperModel {
     decoder: voice_whisper::WhisperDecoder,
 }
 
-/// Supported speech-to-text backend families.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SttBackend {
-    Whisper,
-    Voxtral,
-}
-
-/// Backend-neutral STT model.
-///
-/// Existing callers can continue using `WhisperModel` directly via
-/// `load_model`; this enum is for opt-in backend selection.
-pub enum SttModel {
-    Whisper(Box<WhisperModel>),
-    Voxtral(Box<VoxtralRealtimeSttModel>),
-}
-
-/// Loaded Voxtral Realtime STT model ready for transcription.
-pub struct VoxtralRealtimeSttModel {
-    transcriber: voice_voxtral::VoxtralRealtimeTranscriber,
-    options: voice_voxtral::VoxtralRealtimeTranscriptionOptions,
-}
-
-impl SttBackend {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "whisper" => Ok(Self::Whisper),
-            "voxtral" | "voxtral-realtime" => Ok(Self::Voxtral),
-            other => Err(SttError::Model(format!(
-                "unsupported STT backend {other:?}; expected whisper or voxtral"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Whisper => "whisper",
-            Self::Voxtral => "voxtral",
-        }
-    }
-}
-
-impl SttModel {
-    pub fn backend(&self) -> SttBackend {
-        match self {
-            Self::Whisper(_) => SttBackend::Whisper,
-            Self::Voxtral(_) => SttBackend::Voxtral,
-        }
-    }
-
+impl WhisperModel {
     pub fn transcribe_audio(
         &mut self,
         samples: &[f32],
         sample_rate: u32,
     ) -> Result<TranscribeResult> {
-        match self {
-            Self::Whisper(model) => transcribe_audio(model.as_mut(), samples, sample_rate),
-            Self::Voxtral(model) => model.transcribe_audio(samples, sample_rate),
-        }
-    }
-
-    pub fn set_max_new_tokens(&mut self, max_new_tokens: usize) {
-        if let Self::Voxtral(model) = self {
-            model.set_max_new_tokens(max_new_tokens);
-        }
-    }
-}
-
-impl VoxtralRealtimeSttModel {
-    pub fn set_max_new_tokens(&mut self, max_new_tokens: usize) {
-        self.options.max_new_tokens = max_new_tokens;
-    }
-
-    pub fn transcribe_audio(&self, samples: &[f32], sample_rate: u32) -> Result<TranscribeResult> {
-        let samples = if sample_rate != voice_voxtral::REALTIME_SAMPLE_RATE {
-            resample(samples, sample_rate, voice_voxtral::REALTIME_SAMPLE_RATE)
-        } else {
-            samples.to_vec()
-        };
-        let result = self
-            .transcriber
-            .transcribe_16khz(&samples, self.options)
-            .map_err(|e| SttError::Model(e.to_string()))?;
-        let tokens = result
-            .tokens
-            .into_iter()
-            .map(|token| {
-                u32::try_from(token)
-                    .map_err(|_| SttError::Model(format!("Voxtral token id {token} exceeds u32")))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(TranscribeResult {
-            text: result.text,
-            tokens,
-            sample_rate: voice_voxtral::REALTIME_SAMPLE_RATE,
-        })
+        transcribe_audio(self, samples, sample_rate)
     }
 }
 
@@ -258,87 +169,6 @@ pub fn load_model_on_device(path_or_repo: &str, device: Device) -> Result<Whispe
     .map_err(|e| SttError::Model(e.to_string()))?;
 
     Ok(WhisperModel { decoder })
-}
-
-pub fn default_model_for_backend(backend: SttBackend) -> &'static str {
-    match backend {
-        SttBackend::Whisper => builtin::DEFAULT_MODEL_REPO,
-        SttBackend::Voxtral => voice_voxtral::REALTIME_DEFAULT_REPO,
-    }
-}
-
-pub fn infer_backend_for_model(path_or_repo: &str) -> SttBackend {
-    let value = path_or_repo.to_ascii_lowercase();
-    if value.contains("voxtral") && (value.contains("realtime") || value.contains("2602")) {
-        SttBackend::Voxtral
-    } else {
-        SttBackend::Whisper
-    }
-}
-
-pub fn resolve_backend_and_model(
-    backend: Option<SttBackend>,
-    path_or_repo: Option<&str>,
-) -> (SttBackend, String) {
-    match (backend, path_or_repo) {
-        (Some(backend), Some(path_or_repo)) => (backend, path_or_repo.to_string()),
-        (Some(backend), None) => (backend, default_model_for_backend(backend).to_string()),
-        (None, Some(path_or_repo)) => (
-            infer_backend_for_model(path_or_repo),
-            path_or_repo.to_string(),
-        ),
-        (None, None) => (
-            SttBackend::Whisper,
-            default_model_for_backend(SttBackend::Whisper).to_string(),
-        ),
-    }
-}
-
-pub fn load_backend_model(backend: SttBackend, path_or_repo: &str) -> Result<SttModel> {
-    let device = default_stt_device()?;
-    load_backend_model_on_device(backend, path_or_repo, device)
-}
-
-pub fn load_backend_model_on_device(
-    backend: SttBackend,
-    path_or_repo: &str,
-    device: Device,
-) -> Result<SttModel> {
-    match backend {
-        SttBackend::Whisper => load_model_on_device(path_or_repo, device)
-            .map(|model| SttModel::Whisper(Box::new(model))),
-        SttBackend::Voxtral => load_voxtral_realtime_model_on_device(path_or_repo, device)
-            .map(|model| SttModel::Voxtral(Box::new(model))),
-    }
-}
-
-fn load_voxtral_realtime_model_on_device(
-    path_or_repo: &str,
-    device: Device,
-) -> Result<VoxtralRealtimeSttModel> {
-    let model = voice_voxtral::VoxtralRealtimeModel::load(path_or_repo)
-        .map_err(|e| SttError::Model(e.to_string()))?;
-    let delay_tokens = model
-        .default_delay_tokens()
-        .map_err(|e| SttError::Model(e.to_string()))?;
-    let dtype = default_voxtral_dtype(&device);
-    let transcriber = model
-        .load_transcriber(dtype, &device)
-        .map_err(|e| SttError::Model(e.to_string()))?;
-    Ok(VoxtralRealtimeSttModel {
-        transcriber,
-        options: voice_voxtral::VoxtralRealtimeTranscriptionOptions {
-            delay_tokens,
-            max_new_tokens: usize::MAX,
-        },
-    })
-}
-
-fn default_voxtral_dtype(device: &Device) -> DType {
-    match device {
-        Device::Cpu => DType::F32,
-        _ => DType::F16,
-    }
 }
 
 /// Load the tokenizer from a model directory or HuggingFace repo.
@@ -673,79 +503,6 @@ mod tests {
         assert!(
             matches!(device, Device::Cpu),
             "non-macOS STT should default to CPU"
-        );
-    }
-
-    #[test]
-    fn parses_stt_backends() {
-        assert_eq!(SttBackend::parse("whisper").unwrap(), SttBackend::Whisper);
-        assert_eq!(SttBackend::parse("voxtral").unwrap(), SttBackend::Voxtral);
-        assert_eq!(
-            SttBackend::parse("voxtral-realtime").unwrap(),
-            SttBackend::Voxtral
-        );
-        assert!(SttBackend::parse("kokoro").is_err());
-        assert_eq!(SttBackend::Whisper.as_str(), "whisper");
-        assert_eq!(SttBackend::Voxtral.as_str(), "voxtral");
-    }
-
-    #[test]
-    fn resolves_default_model_for_backend() {
-        assert_eq!(
-            default_model_for_backend(SttBackend::Whisper),
-            builtin::DEFAULT_MODEL_REPO
-        );
-        assert_eq!(
-            default_model_for_backend(SttBackend::Voxtral),
-            voice_voxtral::REALTIME_DEFAULT_REPO
-        );
-    }
-
-    #[test]
-    fn infers_backend_from_model_name() {
-        assert_eq!(
-            infer_backend_for_model("mistralai/Voxtral-Mini-4B-Realtime-2602"),
-            SttBackend::Voxtral
-        );
-        assert_eq!(
-            infer_backend_for_model("/models/voxtral-realtime"),
-            SttBackend::Voxtral
-        );
-        assert_eq!(
-            infer_backend_for_model("distil-whisper/distil-large-v3.5"),
-            SttBackend::Whisper
-        );
-    }
-
-    #[test]
-    fn resolves_backend_and_model_together() {
-        assert_eq!(
-            resolve_backend_and_model(None, None),
-            (SttBackend::Whisper, builtin::DEFAULT_MODEL_REPO.to_string())
-        );
-        assert_eq!(
-            resolve_backend_and_model(Some(SttBackend::Voxtral), None),
-            (
-                SttBackend::Voxtral,
-                voice_voxtral::REALTIME_DEFAULT_REPO.to_string()
-            )
-        );
-        assert_eq!(
-            resolve_backend_and_model(None, Some("mistralai/Voxtral-Mini-4B-Realtime-2602")),
-            (
-                SttBackend::Voxtral,
-                "mistralai/Voxtral-Mini-4B-Realtime-2602".to_string()
-            )
-        );
-        assert_eq!(
-            resolve_backend_and_model(
-                Some(SttBackend::Whisper),
-                Some("mistralai/Voxtral-Mini-4B-Realtime-2602")
-            ),
-            (
-                SttBackend::Whisper,
-                "mistralai/Voxtral-Mini-4B-Realtime-2602".to_string()
-            )
         );
     }
 

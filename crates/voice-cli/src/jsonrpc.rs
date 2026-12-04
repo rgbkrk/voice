@@ -180,7 +180,7 @@ struct Session {
     /// Cache of loaded voices so we don't re-load on every `speak`.
     voice_cache: HashMap<String, candle_core::Tensor>,
     /// Lazily-loaded STT model (only initialized on first `listen` call).
-    stt_model: Option<voice_stt::SttModel>,
+    stt_model: Option<voice_stt::WhisperModel>,
 }
 
 impl Session {
@@ -350,6 +350,22 @@ fn dispatch(
     params: Value,
     id: Value,
 ) -> Option<Response> {
+    let _audio_guard = if matches!(method, "speak" | "listen") {
+        match crate::audio_lock::acquire() {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                return Some(
+                    RpcErr::internal("Interrupted while waiting for audio lock").into_response(id),
+                );
+            }
+            Err(e) => {
+                return Some(RpcErr::internal(format!("Audio lock error: {e}")).into_response(id));
+            }
+        }
+    } else {
+        None
+    };
+
     let result = match method {
         "speak" => handle_speak(session, stdout, params),
         "listen" => handle_listen(session, params),
@@ -599,8 +615,10 @@ fn stream_chunks(
     let channels = NonZero::new(1u16).unwrap();
     let rate = NonZero::new(session.sample_rate).unwrap();
 
+    let mut total_samples: usize = 0;
     for (i, phonemes) in chunks.iter().enumerate() {
         if interrupted() {
+            player.stop();
             break;
         }
         if phonemes.is_empty() {
@@ -622,10 +640,12 @@ fn stream_chunks(
         }
         match voice_tts::generate(&mut session.model, phonemes, voice, speed) {
             Ok(audio) => {
+                total_samples += audio.len();
                 let source = SamplesBuffer::new(channels, rate, audio);
                 player.append(source);
             }
             Err(e) => {
+                player.stop();
                 return Err(RpcErr::internal(format!(
                     "Generation failed on chunk {}: {e}",
                     i + 1
@@ -634,9 +654,12 @@ fn stream_chunks(
         }
     }
 
-    // Wait for playback, checking for Ctrl+C
+    // Wait for playback, checking for Ctrl+C and bounding against stalled audio sinks
+    let expected_secs = total_samples as f32 / session.sample_rate.max(1) as f32;
+    let deadline = Instant::now()
+        + std::time::Duration::from_secs_f32((expected_secs * 1.35 + 5.0).clamp(5.0, 600.0));
     while !player.empty() {
-        if interrupted() {
+        if interrupted() || Instant::now() > deadline {
             player.stop();
             break;
         }

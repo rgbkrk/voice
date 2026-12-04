@@ -149,13 +149,10 @@ struct Session {
     subs: Vec<(String, String)>,
     phoneme_overrides: HashMap<String, String>,
     voice_cache: HashMap<String, candle_core::Tensor>,
-    stt_model: Option<voice_stt::SttModel>,
+    stt_model: Option<voice_stt::WhisperModel>,
     /// Persistent mic — kept open across calls to avoid Bluetooth HFP switches.
     warm_mic: Option<listen::WarmMic>,
     mem_stats: bool,
-    /// Connection to the voice daemon. When present, speak/listen/converse
-    /// are delegated to the daemon instead of running locally.
-    daemon: Option<voice_protocol::client::DaemonClient>,
 }
 
 impl Session {
@@ -195,12 +192,6 @@ enum StdinMsg {
 pub fn run(config: ServerConfig) {
     let (subs, phoneme_overrides) = collect_subs(&config.cli_subs, config.sub_file_path.as_deref());
 
-    // Try to connect to the voice daemon for shared model access
-    let daemon = voice_protocol::client::DaemonClient::connect();
-    if daemon.is_some() && !QUIET.load(Ordering::Relaxed) {
-        eprintln!("voice mcp: connected to voice daemon");
-    }
-
     let mut voice_cache = HashMap::new();
     voice_cache.insert(config.voice_name.clone(), config.voice.clone());
 
@@ -217,7 +208,6 @@ pub fn run(config: ServerConfig) {
         stt_model: None,
         warm_mic: None,
         mem_stats: config.mem_stats,
-        daemon,
     };
 
     // Note: Metal memory management is handled by candle's Metal backend.
@@ -376,7 +366,7 @@ fn handle_tools_list() -> Result<Value, RpcErr> {
         "tools": [
             {
                 "name": "speak",
-                "description": "Speak text aloud. Returns immediately with a queue_id; the daemon plays it through the speakers and serializes playback so utterances never overlap.",
+                "description": "Speak text aloud using local Kokoro TTS. Serializes across overlapping voice processes via an OS file lock so utterances never overlap.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -388,27 +378,9 @@ fn handle_tools_list() -> Result<Value, RpcErr> {
                     "required": ["text"]
                 }
             },
-            // listen is available internally (used by converse) but not exposed
-            // as a standalone MCP tool — converse is strictly better for
-            // interactive use since it combines speak+listen in one round trip.
-            //
-            // {
-            //     "name": "listen",
-            //     "description": "Record from microphone (plays a ding when ready), transcribe speech to text using VAD auto-stop. Blocks until speech is detected and silence timeout fires.",
-            //     "inputSchema": {
-            //         "type": "object",
-            //         "properties": {
-            //             "max_duration_ms": { "type": "number", "description": "Maximum recording duration in milliseconds (default: 30000)" },
-            //             "silence_timeout_ms": { "type": "number", "description": "Stop after this many ms of silence following speech (default: 2000)" },
-            //             "silence_threshold": { "type": "number", "description": "Minimum amplitude for voice activity detection (default: 0.01)" },
-            //             "noise_multiplier": { "type": "number", "description": "Multiplier for calibrated noise floor (default: 3.0)" },
-            //             "calibration_ms": { "type": "number", "description": "Duration in ms to calibrate noise floor (default: 500)" }
-            //         }
-            //     }
-            // },
             {
                 "name": "converse",
-                "description": "Speak a prompt aloud, then wait for the human's spoken reply and return it. The MCP polls the daemon internally, so you get the answer from this one call - no separate poll needed in the common case. Returns {status:\"completed\", heard, spoke} once the human finishes. If they don't start speaking within a short grace window (they're busy), or the reply runs past the block ceiling, returns {status:\"pending\", converse_id} instead - poll converse_result with that id to collect the reply later. Idempotent and safe to retry.",
+                "description": "Speak a prompt aloud, then record from the microphone with VAD auto-stop and return the spoken reply.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -418,18 +390,6 @@ fn handle_tools_list() -> Result<Value, RpcErr> {
                         "max_duration_ms": { "type": "number", "description": "Maximum listen duration in milliseconds (default: 30000)" }
                     },
                     "required": ["text"]
-                }
-            },
-            {
-                "name": "converse_result",
-                "description": "Fetch the state and transcript of a converse by its converse_id. Phase is queued, speaking, listening, completed, failed, or unknown; mic_active is true while recording the human. With wait_ms set, the daemon long-polls up to that many ms (cap 30000) for a terminal result before replying. Fetching by id is idempotent and safe to repeat.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "converse_id": { "type": "string", "description": "The id returned by converse" },
-                        "wait_ms": { "type": "number", "description": "Long-poll up to this many ms for a terminal result (cap 30000, default 0 returns the current state immediately)" }
-                    },
-                    "required": ["converse_id"]
                 }
             },
             {
@@ -511,148 +471,36 @@ fn handle_tools_call(
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
 
-    // Try to reconnect to daemon if we lost connection
-    if session.daemon.is_none() {
-        session.daemon = voice_protocol::client::DaemonClient::connect();
-        if session.daemon.is_some() && !QUIET.load(Ordering::Relaxed) {
-            eprintln!("voice mcp: reconnected to voice daemon");
-        }
-    }
-
-    // Converse blocks in the MCP: fire the daemon converse, then poll it here
-    // until the human answers (or we hand back a converse_id). The agent gets
-    // the reply from this one call instead of firing converse + N polls itself.
-    if name == "converse" && session.daemon.is_some() {
-        let raw = arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        let markdown = arguments
-            .get("markdown")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let text = preprocess_for_daemon(raw, markdown, &session.subs);
-        let voice = arguments
-            .get("voice")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let max_duration_ms = arguments.get("max_duration_ms").and_then(|v| v.as_u64());
-        let daemon = session.daemon.as_mut().unwrap();
-        match converse_blocking(daemon, &text, voice.as_deref(), max_duration_ms) {
-            Ok(value) => {
+    let _audio_guard = if matches!(name, "speak" | "listen" | "converse" | "play_sound") {
+        match crate::audio_lock::acquire() {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
                 return Response::success(
                     id,
                     serde_json::json!({
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
-                        }]
+                        "isError": true,
+                        "content": [{ "type": "text", "text": "Interrupted while waiting for audio lock" }]
                     }),
                 );
             }
             Err(e) => {
-                // Daemon transport failed mid-converse: drop the connection and
-                // fall through to local handling, matching the other daemon ops.
-                eprintln!("voice mcp: converse error: {}, falling back to local", e);
-                session.daemon = None;
+                return Response::success(
+                    id,
+                    serde_json::json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Audio lock error: {e}") }]
+                    }),
+                );
             }
         }
-    }
-
-    // Delegate to the voice daemon if connected (speak/listen/converse_result).
-    // Config tools (set_voice/set_speed/list_voices) stay local.
-    // The daemon queues requests and owns the audio hardware.
-    if let Some(ref mut daemon) = session.daemon {
-        let daemon_result = match name {
-            "speak" => {
-                // Fire-and-forget: enqueue and return immediately. The daemon
-                // owns the audio hardware and serializes playback; blocking the
-                // tool call on playback is what let the host retry and double up.
-                let raw = arguments.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let markdown = arguments
-                    .get("markdown")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let text = preprocess_for_daemon(raw, markdown, &session.subs);
-                Some(daemon.speak(
-                    &text,
-                    arguments.get("voice").and_then(|v| v.as_str()),
-                    arguments.get("speed").and_then(|v| v.as_f64()),
-                ))
-            }
-            "listen" => {
-                Some(daemon.listen(arguments.get("max_duration_ms").and_then(|v| v.as_u64())))
-            }
-            "converse_result" => {
-                let converse_id = arguments
-                    .get("converse_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                Some(daemon.converse_result(
-                    converse_id,
-                    arguments.get("wait_ms").and_then(|v| v.as_u64()),
-                ))
-            }
-            _ => None,
-        };
-
-        if let Some(result) = daemon_result {
-            match result {
-                Ok(resp) => {
-                    // converse_result returns a full view ({converse_id, phase,
-                    // mic_active, result?, error?}). Its `result` is the transcript,
-                    // but the caller polls on `phase`, so pass the whole object
-                    // through instead of unwrapping the inner string (which would
-                    // drop `phase` exactly when it flips to "completed").
-                    //
-                    // Other queued ops return {queue_id, status, result:"<json>"};
-                    // for those we surface the worker's JSON result string.
-                    let text = if name == "converse_result" {
-                        if let Some(r) = &resp.result {
-                            serde_json::to_string(r).unwrap_or_else(|_| "{}".to_string())
-                        } else if let Some(e) = &resp.error {
-                            format!("daemon error: {}", e.message)
-                        } else {
-                            "{}".to_string()
-                        }
-                    } else if let Some(inner) = resp
-                        .result
-                        .as_ref()
-                        .and_then(|r| r.get("result"))
-                        .and_then(|v| v.as_str())
-                    {
-                        // Extract the worker's JSON result string
-                        inner.to_string()
-                    } else if let Some(r) = &resp.result {
-                        serde_json::to_string(r).unwrap_or_else(|_| "{}".to_string())
-                    } else if let Some(e) = &resp.error {
-                        format!("daemon error: {}", e.message)
-                    } else {
-                        "{}".to_string()
-                    };
-                    return Response::success(
-                        id,
-                        serde_json::json!({
-                            "content": [{ "type": "text", "text": text }]
-                        }),
-                    );
-                }
-                Err(e) => {
-                    // Daemon transport failed: drop the connection and fall
-                    // through to local handling for this one call. The next tool
-                    // call reconnects at the top, so a restarted daemon recovers
-                    // on the following request instead of recursing here.
-                    eprintln!("voice mcp: daemon error: {}, falling back to local", e);
-                    session.daemon = None;
-                }
-            }
-        }
-    }
+    } else {
+        None
+    };
 
     let mut result = match name {
         "speak" => voice_speak(session, stdout, arguments),
         "listen" => voice_listen(session, arguments),
         "converse" => voice_converse(session, stdout, arguments),
-        "converse_result" => Err(RpcErr::internal(
-            "converse_result requires the voice daemon; start it with `voice daemon start`",
-        )),
         "set_voice" => voice_set_voice(session, arguments),
         "set_speed" => voice_set_speed(session, arguments),
         "list_voices" => voice_list_voices(session, arguments),
@@ -974,125 +822,6 @@ fn voice_speak(
     }))
 }
 
-/// Fire a converse on the daemon, then poll it here until the human answers or
-/// we hand the id back. This is the smart wait the agent would otherwise do by
-/// hand: one blocking MCP call instead of converse + N `converse_result` polls.
-///
-/// - Human finishes → `{status: "completed", heard, spoke}`.
-/// - Mic open but no speech for `GRACE_MS` (human is busy) → `{status: "pending",
-///   converse_id, ...}`, so the agent can move on and poll `converse_result`.
-/// - Reply runs past `CEILING_MS` → same pending handoff.
-///
-/// The grace clock starts when the mic opens (phase `listening`), not at call
-/// time, so the spoken prompt's own duration never eats into it. Once the human
-/// has started speaking (`heard_speech`), grace no longer applies and we wait
-/// through the whole reply, bounded only by the ceiling.
-fn converse_blocking(
-    daemon: &mut voice_protocol::client::DaemonClient,
-    text: &str,
-    voice: Option<&str>,
-    max_duration_ms: Option<u64>,
-) -> Result<Value, String> {
-    const GRACE_MS: u128 = 8_000;
-    const CEILING_MS: u128 = 90_000;
-    const POLL_MS: u64 = 1_500;
-
-    let fired = daemon.converse(
-        text,
-        voice,
-        max_duration_ms,
-        voice_protocol::client::TtsRequestOptions::default(),
-    )?;
-    let converse_id = fired
-        .result
-        .as_ref()
-        .and_then(|r| r.get("converse_id"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "converse: daemon returned no converse_id".to_string())?
-        .to_string();
-
-    let start = Instant::now();
-    let mut listening_since: Option<Instant> = None;
-    loop {
-        // The daemon long-polls up to POLL_MS on non-terminal states, so this
-        // loop paces itself (~POLL_MS per turn) without a sleep.
-        let resp = daemon.converse_result(&converse_id, Some(POLL_MS))?;
-        let view = resp.result.unwrap_or_else(|| serde_json::json!({}));
-        let phase = view
-            .get("phase")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-
-        match phase {
-            "completed" => return Ok(converse_completed_value(&view)),
-            "failed" => {
-                return Err(view
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("converse failed")
-                    .to_string())
-            }
-            "listening" => {
-                let heard = view
-                    .get("heard_speech")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if !heard {
-                    let since = *listening_since.get_or_insert_with(Instant::now);
-                    if since.elapsed().as_millis() >= GRACE_MS {
-                        return Ok(converse_pending_value(
-                            &converse_id,
-                            phase,
-                            "human hasn't started speaking",
-                        ));
-                    }
-                }
-                // heard: keep waiting through the reply.
-            }
-            _ => {
-                // queued / speaking (TTS playing) / transient unknown: keep waiting.
-            }
-        }
-
-        if start.elapsed().as_millis() >= CEILING_MS {
-            return Ok(converse_pending_value(
-                &converse_id,
-                phase,
-                "reply still in progress",
-            ));
-        }
-    }
-}
-
-/// Shape a completed converse view into the agent-facing result. The daemon
-/// nests the transcript as a JSON string under `result`; unwrap it so the agent
-/// sees structured `heard`/`spoke` rather than an escaped blob.
-fn converse_completed_value(view: &Value) -> Value {
-    let inner = view
-        .get("result")
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    serde_json::json!({
-        "status": "completed",
-        "heard": inner.get("heard").cloned().unwrap_or(Value::Null),
-        "spoke": inner.get("spoke").cloned().unwrap_or(Value::Null),
-    })
-}
-
-/// The handoff result when there is no transcript yet: give the agent the
-/// converse_id to poll `converse_result` with later.
-fn converse_pending_value(converse_id: &str, phase: &str, reason: &str) -> Value {
-    serde_json::json!({
-        "status": "pending",
-        "converse_id": converse_id,
-        "phase": phase,
-        "note": format!(
-            "No reply yet ({reason}). Poll converse_result with this converse_id to collect it."
-        ),
-    })
-}
-
 fn voice_converse(
     session: &mut Session,
     stdout: &mut io::Stdout,
@@ -1309,22 +1038,6 @@ fn voice_play_sound(params: Value) -> Result<Value, RpcErr> {
 
 // ── Audio playback ────────────────────────────────────────────────────
 
-/// Apply the same text preprocessing the local TTS path uses, so the daemon
-/// gets clean text even though it doesn't know about our subs config.
-fn preprocess_for_daemon(raw: &str, markdown: bool, subs: &[(String, String)]) -> String {
-    let text = if markdown {
-        strip_markdown(raw)
-    } else {
-        raw.to_string()
-    };
-    let text = apply_tech_subs(&text);
-    if subs.is_empty() {
-        text
-    } else {
-        apply_substitutions(&text, subs)
-    }
-}
-
 fn stream_chunks(
     session: &mut Session,
     _stdout: &mut io::Stdout,
@@ -1342,8 +1055,10 @@ fn stream_chunks(
     let channels = NonZero::new(1u16).unwrap();
     let rate = NonZero::new(session.sample_rate).unwrap();
 
+    let mut total_samples: usize = 0;
     for (i, phonemes) in chunks.iter().enumerate() {
         if interrupted() {
+            player.stop();
             break;
         }
         if phonemes.is_empty() {
@@ -1354,10 +1069,12 @@ fn stream_chunks(
         }
         match voice_tts::generate(&mut session.model, phonemes, voice, speed) {
             Ok(audio) => {
+                total_samples += audio.len();
                 let source = SamplesBuffer::new(channels, rate, audio);
                 player.append(source);
             }
             Err(e) => {
+                player.stop();
                 return Err(RpcErr::internal(format!(
                     "Generation failed on chunk {}: {e}",
                     i + 1
@@ -1366,8 +1083,11 @@ fn stream_chunks(
         }
     }
 
+    let expected_secs = total_samples as f32 / session.sample_rate.max(1) as f32;
+    let deadline = Instant::now()
+        + std::time::Duration::from_secs_f32((expected_secs * 1.35 + 5.0).clamp(5.0, 600.0));
     while !player.empty() {
-        if interrupted() {
+        if interrupted() || Instant::now() > deadline {
             player.stop();
             break;
         }
@@ -1383,40 +1103,4 @@ fn write_response(stdout: &mut io::Stdout, resp: &Response) {
     let json = serde_json::to_string(resp).unwrap();
     let _ = writeln!(stdout, "{json}");
     let _ = stdout.flush();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{converse_completed_value, converse_pending_value};
-    use serde_json::json;
-
-    #[test]
-    fn completed_value_unwraps_nested_transcript() {
-        // The daemon nests the transcript as a JSON *string* under `result`.
-        let view = json!({
-            "phase": "completed",
-            "result": r#"{"heard":{"text":"hello"},"spoke":{"chunks":1}}"#,
-        });
-        let out = converse_completed_value(&view);
-        assert_eq!(out["status"], "completed");
-        assert_eq!(out["heard"]["text"], "hello");
-        assert_eq!(out["spoke"]["chunks"], 1);
-    }
-
-    #[test]
-    fn completed_value_tolerates_missing_result() {
-        let out = converse_completed_value(&json!({ "phase": "completed" }));
-        assert_eq!(out["status"], "completed");
-        assert!(out["heard"].is_null());
-        assert!(out["spoke"].is_null());
-    }
-
-    #[test]
-    fn pending_value_carries_the_id() {
-        let out = converse_pending_value("abc123", "listening", "human hasn't started speaking");
-        assert_eq!(out["status"], "pending");
-        assert_eq!(out["converse_id"], "abc123");
-        assert_eq!(out["phase"], "listening");
-        assert!(out["note"].as_str().unwrap().contains("converse_result"));
-    }
 }

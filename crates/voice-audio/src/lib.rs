@@ -47,6 +47,42 @@ impl fmt::Display for AudioOutputFormat {
     }
 }
 
+/// Downmix interleaved multi-channel PCM samples to mono by averaging each frame.
+#[derive(Debug, Clone)]
+pub struct InterleavedMonoMixer {
+    channels: usize,
+    pending_sum: f32,
+    pending_count: usize,
+}
+
+impl InterleavedMonoMixer {
+    pub fn new(channels: usize) -> Self {
+        Self {
+            channels: channels.max(1),
+            pending_sum: 0.0,
+            pending_count: 0,
+        }
+    }
+
+    pub fn push(&mut self, sample: f32) -> Option<f32> {
+        if self.channels == 1 {
+            return Some(sample);
+        }
+
+        self.pending_sum += sample;
+        self.pending_count += 1;
+
+        if self.pending_count == self.channels {
+            let mixed = self.pending_sum / self.channels as f32;
+            self.pending_sum = 0.0;
+            self.pending_count = 0;
+            Some(mixed)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn save_audio(
     samples: &[f32],
     path: &Path,

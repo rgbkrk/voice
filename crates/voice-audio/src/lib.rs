@@ -1,4 +1,4 @@
-//! Audio container and codec helpers shared by the CLI and daemon.
+//! Audio container, codec, and channel-mixing helpers.
 
 use hound::{WavSpec, WavWriter};
 use std::fmt;

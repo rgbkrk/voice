@@ -1359,25 +1359,15 @@ fn default_stt_device_label() -> &'static str {
     }
 }
 
-/// Load an STT model quietly (used by `converse` while TTS is speaking so
-/// "Ready to listen." is not printed before speech finishes).
-pub fn load_stt_model_quiet(model_override: Option<&str>) -> voice_stt::WhisperModel {
+/// Load an STT model quietly without exiting the process, returning errors to
+/// the caller so `converse` can finish or abort TTS cleanly on the main thread.
+pub fn try_load_stt_model_quiet(
+    model_override: Option<&str>,
+) -> Result<voice_stt::WhisperModel, String> {
     let repo = resolve_stt_model_repo(model_override);
-    let device = match voice_stt::default_stt_device() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("Failed to initialize STT device: {e}");
-            std::process::exit(1);
-        }
-    };
-    match voice_stt::load_model_on_device(&repo, device) {
-        Ok(model) => model,
-        Err(e) => {
-            eprintln!("Failed to load STT model ({repo}): {e}");
-            eprintln!("Model weights will be downloaded from HuggingFace on first run.");
-            std::process::exit(1);
-        }
-    }
+    let device = voice_stt::default_stt_device().map_err(|e| e.to_string())?;
+    voice_stt::load_model_on_device(&repo, device)
+        .map_err(|e| format!("Failed to load STT model ({repo}): {e}"))
 }
 
 /// Load an STT model with an optional repo/path override.

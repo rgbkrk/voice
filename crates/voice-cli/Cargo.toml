@@ -17,7 +17,6 @@ path = "src/main.rs"
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
-disabled-strategies = ["quick-install"]
 
 [package.metadata.binstall.signing]
 algorithm = "minisign"
@@ -37,6 +36,3 @@ ctrlc = "3.5.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 dirs = "6"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"

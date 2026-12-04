@@ -779,12 +779,14 @@ fn voice_speak(
 
     let speed = p.speed.unwrap_or(session.speed);
 
-    let voice_ref: *const candle_core::Tensor = if let Some(ref name) = p.voice {
-        session.get_voice(name).map_err(RpcErr::invalid_params)? as *const _
+    let voice = if let Some(ref name) = p.voice {
+        session
+            .get_voice(name)
+            .map_err(RpcErr::invalid_params)?
+            .clone()
     } else {
-        &session.voice as *const _
+        session.voice.clone()
     };
-    let voice = unsafe { &*voice_ref };
 
     let chunks: Vec<String> = if let Some(ref phonemes) = p.phonemes {
         vec![phonemes.clone()]
@@ -813,7 +815,7 @@ fn voice_speak(
     };
 
     let started = Instant::now();
-    stream_chunks(session, stdout, voice, &chunks, speed)?;
+    stream_chunks(session, stdout, &voice, &chunks, speed)?;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     Ok(serde_json::json!({

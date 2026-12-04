@@ -73,15 +73,21 @@ pub fn tokenizer_for_repo(repo_id: &str) -> Option<Result<tokenizers::Tokenizer>
 mod tests {
     use super::*;
 
-    /// The default model must ship embedded, parseable metadata so the daemon
-    /// starts without a config/tokenizer fetch. Guards future default changes.
+    /// Both platform default models must ship embedded, parseable metadata for
+    /// zero-network startup. Guards future default changes.
     #[test]
     fn default_model_metadata_is_embedded_and_parses() {
-        config_for_repo(DEFAULT_MODEL_REPO)
-            .unwrap_or_else(|| panic!("no embedded config for default {DEFAULT_MODEL_REPO}"))
-            .expect("default config parses");
-        tokenizer_for_repo(DEFAULT_MODEL_REPO)
-            .unwrap_or_else(|| panic!("no embedded tokenizer for default {DEFAULT_MODEL_REPO}"))
-            .expect("default tokenizer parses");
+        for repo in [
+            DEFAULT_MODEL_REPO,
+            METAL_DEFAULT_MODEL_REPO,
+            CPU_DEFAULT_MODEL_REPO,
+        ] {
+            config_for_repo(repo)
+                .unwrap_or_else(|| panic!("no embedded config for default {repo}"))
+                .expect("default config parses");
+            tokenizer_for_repo(repo)
+                .unwrap_or_else(|| panic!("no embedded tokenizer for default {repo}"))
+                .expect("default tokenizer parses");
+        }
     }
 }

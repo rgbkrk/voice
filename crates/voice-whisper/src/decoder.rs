@@ -241,6 +241,7 @@ impl WhisperDecoder {
         }
         tokens.push(self.transcribe_token);
         tokens.push(self.no_timestamps_token);
+        let prompt_len = tokens.len();
 
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 
@@ -292,7 +293,8 @@ impl WhisperDecoder {
             .tokenizer
             .decode(&tokens, true)
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-        let avg_logprob = sum_logprob / tokens.len() as f64;
+        let generated_len = tokens.len().saturating_sub(prompt_len).max(1);
+        let avg_logprob = sum_logprob / generated_len as f64;
 
         Ok(DecodingResult {
             tokens,
@@ -310,20 +312,15 @@ impl WhisperDecoder {
     /// `compression_ratio > COMPRESSION_RATIO_THRESHOLD` (2.4).
     fn decode_with_fallback(&mut self, mel: &Tensor) -> candle_core::Result<DecodingResult> {
         for (i, &t) in m::TEMPERATURES.iter().enumerate() {
-            let dr = self.decode(mel, t, 299_792_458 + i as u64);
+            let dr = self.decode(mel, t, 299_792_458 + i as u64)?;
             if i == m::TEMPERATURES.len() - 1 {
-                return dr;
+                return Ok(dr);
             }
-            match dr {
-                Ok(dr) => {
-                    let ratio = compression_ratio(&dr.text);
-                    let needs_fallback = dr.avg_logprob < m::LOGPROB_THRESHOLD
-                        || ratio > m::COMPRESSION_RATIO_THRESHOLD;
-                    if !needs_fallback || dr.no_speech_prob > m::NO_SPEECH_THRESHOLD {
-                        return Ok(dr);
-                    }
-                }
-                Err(_) => continue,
+            let ratio = compression_ratio(&dr.text);
+            let needs_fallback =
+                dr.avg_logprob < m::LOGPROB_THRESHOLD || ratio > m::COMPRESSION_RATIO_THRESHOLD;
+            if !needs_fallback || dr.no_speech_prob > m::NO_SPEECH_THRESHOLD {
+                return Ok(dr);
             }
         }
         unreachable!()

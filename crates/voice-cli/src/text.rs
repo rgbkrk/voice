@@ -151,8 +151,7 @@ pub(crate) fn collect_subs(
     (text_subs, phoneme_overrides)
 }
 
-/// Apply markdown stripping, tech subs, and text substitutions before sending
-/// text to the daemon.
+/// Apply markdown stripping, tech subs, and text substitutions before G2P.
 pub(crate) fn preprocess_text(
     text: String,
     markdown: bool,

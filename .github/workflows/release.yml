@@ -6,10 +6,24 @@ on:
 
 permissions:
   contents: write
-  id-token: write
 
 jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify tag matches voice crate version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CRATE_VERSION="$(awk -F '"' '/^version = / { print $2; exit }' crates/voice-cli/Cargo.toml)"
+          if [ "$TAG_VERSION" != "$CRATE_VERSION" ]; then
+            echo "::error::Tag v$TAG_VERSION does not match crates/voice-cli/Cargo.toml version $CRATE_VERSION"
+            exit 1
+          fi
+
   build-macos:
+    needs: verify-tag
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -43,6 +57,7 @@ jobs:
           path: dist/*
 
   build-linux:
+    needs: verify-tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -62,6 +77,16 @@ jobs:
           mkdir -p dist
           cp target/release/voice dist/
           cd dist && tar czf voice-x86_64-unknown-linux-gnu.tar.gz voice && cd ..
+
+      - name: Sign release assets
+        if: env.MINISIGN_KEY != ''
+        env:
+          MINISIGN_KEY: ${{ secrets.MINISIGN_KEY }}
+        run: |
+          sudo apt-get install -y minisign
+          echo "$MINISIGN_KEY" > /tmp/signing.key
+          minisign -S -W -s /tmp/signing.key -x dist/voice-x86_64-unknown-linux-gnu.tar.gz.sig -m dist/voice-x86_64-unknown-linux-gnu.tar.gz
+          rm -f /tmp/signing.key
 
       - uses: actions/upload-artifact@v4
         with:

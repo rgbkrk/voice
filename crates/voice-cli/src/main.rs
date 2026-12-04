@@ -583,11 +583,11 @@ fn run_converse(args: ConverseArgs) {
         text::preprocess_text(raw_text, args.markdown, &args.subs, args.sub_file.clone());
 
     // Load Kokoro (~85 ms) and Whisper in parallel in-process so `voice converse`
-    // starts speaking immediately and never stalls behind a queued or wedged daemon.
+    // starts speaking immediately without extra startup latency.
     let tts_handle = std::thread::spawn(|| voice_tts::load_model(MODEL_REPO));
     let stt_model_override = args.stt_model.clone();
     let stt_handle =
-        std::thread::spawn(move || listen::load_stt_model_quiet(stt_model_override.as_deref()));
+        std::thread::spawn(move || listen::try_load_stt_model_quiet(stt_model_override.as_deref()));
 
     let chunks = if phoneme_overrides.is_empty() {
         voice_g2p::text_to_phoneme_chunks(&text)
@@ -632,7 +632,12 @@ fn run_converse(args: ConverseArgs) {
     }
 
     let mut stt_model = match stt_handle.join() {
-        Ok(m) => m,
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            eprintln!("{e}");
+            eprintln!("Model weights will be downloaded from HuggingFace on first run.");
+            std::process::exit(1);
+        }
         Err(_) => {
             eprintln!("STT model loading panicked");
             std::process::exit(1);

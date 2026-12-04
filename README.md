@@ -68,6 +68,7 @@ See [SKILL.md](SKILL.md) for agent tool usage.
 | `voice-g2p` | English G2P pipeline (misaki dictionary, perceptron POS tagger, espeak-ng fallback) |
 | `voice-stt` | High-level Whisper STT API, audio decoding, resampling, per-machine defaults |
 | `voice-whisper` | Whisper decoder on Candle with pause-aware chunking and anti-loop fallback |
+| `voice-vad` | Pure-Candle Silero VAD v5 + Pipecat Smart Turn v3.2 semantic end-of-turn detection |
 | `voice-audio` | WAV / Ogg-Opus encoding, speed adjustment, and channel downmixing |
 
 ## Development

@@ -1,6 +1,6 @@
 [package]
 name = "voice-whisper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95.0"
 description = "Whisper STT on candle with Metal acceleration"
@@ -12,5 +12,6 @@ candle-core = { workspace = true }
 candle-nn = { workspace = true }
 candle-transformers = { workspace = true }
 byteorder = "1"
+flate2 = "1"
 tokenizers = { workspace = true }
 rand = "0.10"

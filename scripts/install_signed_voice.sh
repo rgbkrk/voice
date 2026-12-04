@@ -64,6 +64,6 @@ codesign --display --entitlements - --xml "$BIN" 2>/dev/null | grep -q "audio-in
   || echo "  ✗ audio-input entitlement missing — mic access will fail under hardened runtime"
 
 echo
-echo "Done. Now run:  voice daemon install"
-echo "The mic permission prompt fires during install and, thanks to the stable"
-echo "signature, won't re-prompt on future rebuilds signed with the same identity."
+echo "Done. Test microphone capture with:  voice converse \"Testing microphone permissions.\""
+echo "Thanks to the stable signature, macOS won't re-prompt on future rebuilds"
+echo "signed with the same identity."

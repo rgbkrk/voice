@@ -1,6 +1,6 @@
 [package]
 name = "voice"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.95.0"
 default-run = "voice"
@@ -13,15 +13,10 @@ readme = "README.md"
 name = "voice"
 path = "src/main.rs"
 
-[[bin]]
-name = "voxtral"
-path = "src/bin/voxtral.rs"
-
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
-disabled-strategies = ["quick-install"]
 
 [package.metadata.binstall.signing]
 algorithm = "minisign"
@@ -29,23 +24,15 @@ pubkey = "RWRmHACtt9SpjQB/l+dAoCe+3iqxq/Xe/90P6dyCW70axzy3UkWl+Ave"
 
 [dependencies]
 voice-tts = { version = "0.3.0", path = "../voice-tts" }
-voice-voxtral = { version = "0.1.0", path = "../voice-voxtral" }
 candle-core = { workspace = true }
 voice-g2p = { version = "0.2.2", path = "../voice-g2p" }
-voice-stt = { version = "0.2.0", path = "../voice-stt" }
+voice-stt = { version = "0.3.0", path = "../voice-stt" }
+voice-audio = { version = "0.2.0", path = "../voice-audio" }
 clap = { version = "4", features = ["derive"] }
 rodio = { version = "0.22", features = ["experimental"] }
 hound = { workspace = true }
 pulldown-cmark = "0.13.1"
 ctrlc = "3.5.2"
-crossterm = "0.29"
 serde = { workspace = true }
 serde_json = { workspace = true }
-voice-protocol = { version = "0.1.0", path = "../voice-protocol" }
-voice-stream = { version = "0.1.0", path = "../voice-stream" }
-voice-audio = { version = "0.1.0", path = "../voice-audio" }
-voice-daemon = { version = "0.1.0", path = "../voice-daemon" }
 dirs = "6"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"

@@ -7,14 +7,22 @@
 
 use crate::error::{Result, SttError};
 
-/// Default HuggingFace repo ID for STT.
+/// Default STT model on Apple Silicon (Metal GPU).
+pub const METAL_DEFAULT_MODEL_REPO: &str = "distil-whisper/distil-large-v3.5";
+
+/// Default STT model on CPU-only hosts (Linux / non-macOS).
+pub const CPU_DEFAULT_MODEL_REPO: &str = "distil-whisper/distil-medium.en";
+
+/// Default HuggingFace repo ID for STT on this machine.
 ///
-/// distil-large-v3.5: English transcription on the large-v3 architecture
-/// (~1.5GB weights). Drop-in upgrade over distil-large-v3 with markedly fewer
-/// repetition errors on trailing silence. Override with `STT_MODEL`, e.g.
-/// `openai/whisper-large-v3` for multilingual or
-/// `distil-whisper/distil-medium.en` for smaller/faster.
-pub const DEFAULT_MODEL_REPO: &str = "distil-whisper/distil-large-v3.5";
+/// Uses `distil-whisper/distil-large-v3.5` on macOS (Metal GPU) and
+/// `distil-whisper/distil-medium.en` on CPU-only hosts. Override with
+/// `STT_MODEL`, e.g. `openai/whisper-large-v3` for multilingual.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_MODEL_REPO: &str = METAL_DEFAULT_MODEL_REPO;
+
+#[cfg(not(target_os = "macos"))]
+pub const DEFAULT_MODEL_REPO: &str = CPU_DEFAULT_MODEL_REPO;
 
 // Embedded data for zero-fetch init
 const DISTIL_MEDIUM_EN_CONFIG: &str = include_str!("../data/distil_medium_en_config.json");
@@ -65,15 +73,21 @@ pub fn tokenizer_for_repo(repo_id: &str) -> Option<Result<tokenizers::Tokenizer>
 mod tests {
     use super::*;
 
-    /// The default model must ship embedded, parseable metadata so the daemon
-    /// starts without a config/tokenizer fetch. Guards future default changes.
+    /// Both platform default models must ship embedded, parseable metadata for
+    /// zero-network startup. Guards future default changes.
     #[test]
     fn default_model_metadata_is_embedded_and_parses() {
-        config_for_repo(DEFAULT_MODEL_REPO)
-            .unwrap_or_else(|| panic!("no embedded config for default {DEFAULT_MODEL_REPO}"))
-            .expect("default config parses");
-        tokenizer_for_repo(DEFAULT_MODEL_REPO)
-            .unwrap_or_else(|| panic!("no embedded tokenizer for default {DEFAULT_MODEL_REPO}"))
-            .expect("default tokenizer parses");
+        for repo in [
+            DEFAULT_MODEL_REPO,
+            METAL_DEFAULT_MODEL_REPO,
+            CPU_DEFAULT_MODEL_REPO,
+        ] {
+            config_for_repo(repo)
+                .unwrap_or_else(|| panic!("no embedded config for default {repo}"))
+                .expect("default config parses");
+            tokenizer_for_repo(repo)
+                .unwrap_or_else(|| panic!("no embedded tokenizer for default {repo}"))
+                .expect("default tokenizer parses");
+        }
     }
 }

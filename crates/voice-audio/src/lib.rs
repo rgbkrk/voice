@@ -1,4 +1,4 @@
-//! Audio container and codec helpers shared by the CLI and daemon.
+//! Audio container, codec, and channel-mixing helpers.
 
 use hound::{WavSpec, WavWriter};
 use std::fmt;
@@ -44,6 +44,42 @@ impl AudioOutputFormat {
 impl fmt::Display for AudioOutputFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Downmix interleaved multi-channel PCM samples to mono by averaging each frame.
+#[derive(Debug, Clone)]
+pub struct InterleavedMonoMixer {
+    channels: usize,
+    pending_sum: f32,
+    pending_count: usize,
+}
+
+impl InterleavedMonoMixer {
+    pub fn new(channels: usize) -> Self {
+        Self {
+            channels: channels.max(1),
+            pending_sum: 0.0,
+            pending_count: 0,
+        }
+    }
+
+    pub fn push(&mut self, sample: f32) -> Option<f32> {
+        if self.channels == 1 {
+            return Some(sample);
+        }
+
+        self.pending_sum += sample;
+        self.pending_count += 1;
+
+        if self.pending_count == self.channels {
+            let mixed = self.pending_sum / self.channels as f32;
+            self.pending_sum = 0.0;
+            self.pending_count = 0;
+            Some(mixed)
+        } else {
+            None
+        }
     }
 }
 

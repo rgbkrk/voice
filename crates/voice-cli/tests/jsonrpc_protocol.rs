@@ -1,11 +1,11 @@
 //! Integration tests for the JSON-RPC 2.0 stdio server.
 //!
-//! These tests spawn the `voice` binary with `--jsonrpc` and communicate
+//! These tests spawn `voice serve -q` and communicate
 //! over stdin/stdout. They test protocol compliance — correct response
 //! structure, error codes, notification handling.
 //!
 //! **All tests require the TTS model** (~312MB, downloaded from HuggingFace
-//! on first run) because the `voice --jsonrpc` server loads it at startup.
+//! on first run) because `voice serve` loads it at startup.
 //! They are marked `#[ignore]` to avoid blocking CI.
 //!
 //! Run them locally with:
@@ -24,19 +24,19 @@ struct Server {
 }
 
 impl Server {
-    /// Spawn a new `voice --jsonrpc -q` server process.
+    /// Spawn a new `voice serve -q` server process.
     ///
     /// Uses the binary built by `cargo test`, which should be in the
     /// target directory. Falls back to `voice` on PATH.
     fn spawn() -> Self {
         let bin = Self::find_binary();
         let mut child = Command::new(bin)
-            .args(["--jsonrpc", "-q"])
+            .args(["serve", "-q"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("Failed to spawn voice --jsonrpc");
+            .expect("Failed to spawn voice serve");
 
         let stdin = child.stdin.take().expect("Failed to open stdin");
         let stdout = child.stdout.take().expect("Failed to open stdout");

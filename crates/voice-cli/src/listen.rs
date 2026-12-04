@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use rodio::microphone::MicrophoneBuilder;
 use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, Player};
-use voice_stream::InterleavedMonoMixer;
+use voice_audio::InterleavedMonoMixer;
 
 use crate::{INTERRUPTED, QUIET};
 
@@ -232,8 +232,13 @@ fn play_sound(samples: &[f32], sample_rate: u32, channels: u16) {
     };
     player.append(SamplesBuffer::new(ch, rate, samples.to_vec()));
 
-    while !player.empty() {
+    let expected_secs = samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+    let deadline = Instant::now() + Duration::from_secs_f32((expected_secs + 2.0).clamp(2.0, 35.0));
+    while !player.empty() && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if !player.empty() {
+        player.stop();
     }
 }
 
@@ -334,7 +339,8 @@ pub struct WarmMic {
     mic_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Snapshot of the live VAD recording buffer for best-effort partial work.
+/// Snapshot of the live VAD recording buffer for progress callbacks.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VadProgressSnapshot {
     pub samples: Vec<f32>,
@@ -506,8 +512,7 @@ impl WarmMic {
 
             if speech_started
                 && is_speech
-                && progress_interval
-                    .is_some_and(|interval| last_progress_at.elapsed() >= interval)
+                && progress_interval.is_some_and(|interval| last_progress_at.elapsed() >= interval)
             {
                 let samples = self.buffer.lock().unwrap().clone();
                 let audio_ms =
@@ -667,45 +672,6 @@ fn log_recording_stats(samples: &[f32], sample_rate: u32) {
             max_abs
         );
     }
-}
-
-/// Exercise speaker playback and mic capture so the OS surfaces any
-/// permission prompt now, rather than on the hot path when an agent is
-/// mid-`converse` waiting on a reply.
-///
-/// On macOS, microphone access is gated by TCC and the prompt fires on first
-/// capture. Running this from the `voice` binary during `voice daemon install`
-/// pins the grant to that binary identity, which the daemon (`voice daemon
-/// start`) then inherits. Playback is best-effort and non-fatal; a denied or
-/// missing mic returns `Err` so the caller can surface a clear failure.
-pub fn warmup_permissions() -> Result<(), String> {
-    // Speaker first: short ding. Playback isn't TCC-gated, but a silent or
-    // missing output device is worth surfacing at install time.
-    play_ding();
-
-    // Mic: open the stream (this triggers the TCC prompt) and drain a brief
-    // window so the OS registers real capture, then tear it down.
-    let (name, sample_rate, mic) = open_mic()?;
-    eprintln!("  mic:     {name} ({sample_rate}Hz)");
-
-    let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let peak = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let channels = mic.config().channel_count.get();
-
-    let mic_thread = start_mic_drain(
-        mic,
-        Arc::clone(&buffer),
-        Arc::clone(&peak),
-        Arc::clone(&stop),
-        channels,
-    );
-
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    stop.store(true, Ordering::SeqCst);
-    let _ = mic_thread.join();
-
-    Ok(())
 }
 
 // ── Recording modes ────────────────────────────────────────────────────
@@ -1165,7 +1131,7 @@ pub fn record_continuous(
 /// The model is moved into this thread because single-threaded access is
 /// required by the decoder state.
 pub fn transcribe_segments(
-    mut model: voice_stt::SttModel,
+    mut model: voice_stt::WhisperModel,
     segments: mpsc::Receiver<Segment>,
 ) -> mpsc::Receiver<SegmentResult> {
     let (tx, rx) = mpsc::channel::<SegmentResult>();
@@ -1216,12 +1182,8 @@ pub fn transcribe_segments(
 /// Run continuous listen mode: record → segment → transcribe → print.
 ///
 /// Entry point for `voice listen --continuous`.
-pub fn listen_continuous() {
-    listen_continuous_with_options(SttLoadOptions::default());
-}
-
-pub fn listen_continuous_with_options(options: SttLoadOptions) {
-    let model = load_stt_with_options(options);
+pub fn listen_continuous(model_override: Option<&str>) {
+    let model = load_stt_model(model_override);
 
     if !QUIET.load(Ordering::Relaxed) {
         eprintln!("Listening continuously... (Ctrl+C to stop)\n");
@@ -1371,31 +1333,18 @@ fn days_to_ymd(days: u64) -> (u64, u64, u64) {
 
 // ── STT model helpers ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Default)]
-pub struct SttLoadOptions {
-    pub backend: Option<voice_stt::SttBackend>,
-    pub model: Option<String>,
-    pub max_new_tokens: Option<usize>,
-}
-
-impl SttLoadOptions {
-    pub fn is_explicit(&self) -> bool {
-        self.backend.is_some() || self.model.is_some() || self.max_new_tokens.is_some()
+/// Resolve the Whisper model repo ID from an explicit CLI flag, `STT_MODEL` env
+/// var, or the compiled per-machine default.
+pub fn resolve_stt_model_repo(model_override: Option<&str>) -> String {
+    if let Some(model) = model_override.filter(|s| !s.trim().is_empty()) {
+        return model.trim().to_string();
     }
-}
-
-/// STT backend/model the CLI loads. Defaults to Whisper with the shared
-/// [`voice_stt::builtin::DEFAULT_MODEL_REPO`] (distil-large-v3.5). Override with
-/// `STT_BACKEND=voxtral` and/or `STT_MODEL`, or pass explicit CLI options.
-fn resolve_stt_load_options(options: &SttLoadOptions) -> Result<(voice_stt::SttBackend, String), String> {
-    let env_backend = match std::env::var("STT_BACKEND") {
-        Ok(value) => Some(voice_stt::SttBackend::parse(value.trim()).map_err(|e| e.to_string())?),
-        Err(_) => None,
-    };
-    let env_model = std::env::var("STT_MODEL").ok();
-    let backend = options.backend.or(env_backend);
-    let model = options.model.as_deref().or(env_model.as_deref());
-    Ok(voice_stt::resolve_backend_and_model(backend, model))
+    if let Ok(env_model) = std::env::var("STT_MODEL") {
+        if !env_model.trim().is_empty() {
+            return env_model.trim().to_string();
+        }
+    }
+    voice_stt::builtin::DEFAULT_MODEL_REPO.to_string()
 }
 
 fn default_stt_device_label() -> &'static str {
@@ -1410,15 +1359,20 @@ fn default_stt_device_label() -> &'static str {
     }
 }
 
-/// Load STT model. Prints progress to stderr unless quiet.
-///
-/// The tokenizer is loaded internally by the model — no separate load needed.
-pub fn load_stt() -> voice_stt::SttModel {
-    load_stt_with_options(SttLoadOptions::default())
+/// Load an STT model quietly without exiting the process, returning errors to
+/// the caller so `converse` can finish or abort TTS cleanly on the main thread.
+pub fn try_load_stt_model_quiet(
+    model_override: Option<&str>,
+) -> Result<voice_stt::WhisperModel, String> {
+    let repo = resolve_stt_model_repo(model_override);
+    let device = voice_stt::default_stt_device().map_err(|e| e.to_string())?;
+    voice_stt::load_model_on_device(&repo, device)
+        .map_err(|e| format!("Failed to load STT model ({repo}): {e}"))
 }
 
-pub fn load_stt_with_options(options: SttLoadOptions) -> voice_stt::SttModel {
-    match try_load_stt_with_options(options) {
+/// Load an STT model with an optional repo/path override.
+pub fn load_stt_model(model_override: Option<&str>) -> voice_stt::WhisperModel {
+    match try_load_stt_model(model_override) {
         Ok(model) => model,
         Err(e) => {
             eprintln!("Failed to load STT model: {e}");
@@ -1428,31 +1382,21 @@ pub fn load_stt_with_options(options: SttLoadOptions) -> voice_stt::SttModel {
     }
 }
 
-pub fn try_load_stt() -> Result<voice_stt::SttModel, String> {
-    try_load_stt_with_options(SttLoadOptions::default())
+pub fn try_load_stt() -> Result<voice_stt::WhisperModel, String> {
+    try_load_stt_model(None)
 }
 
-pub fn try_load_stt_with_options(options: SttLoadOptions) -> Result<voice_stt::SttModel, String> {
-    let (backend, repo) = match resolve_stt_load_options(&options) {
-        Ok(resolved) => resolved,
-        Err(e) => return Err(format!("invalid STT configuration: {e}")),
-    };
+pub fn try_load_stt_model(model_override: Option<&str>) -> Result<voice_stt::WhisperModel, String> {
+    let repo = resolve_stt_model_repo(model_override);
 
     if !QUIET.load(Ordering::Relaxed) {
-        eprintln!(
-            "Loading speech-to-text model (backend={}, model={repo})...",
-            backend.as_str()
-        );
+        eprintln!("Loading speech-to-text model ({repo})...");
     }
 
     let device_label = default_stt_device_label();
     let load_start = Instant::now();
     let device = voice_stt::default_stt_device().map_err(|e| e.to_string())?;
-    let mut model = voice_stt::load_backend_model_on_device(backend, &repo, device)
-        .map_err(|e| e.to_string())?;
-    if let Some(max_new_tokens) = options.max_new_tokens {
-        model.set_max_new_tokens(max_new_tokens);
-    }
+    let model = voice_stt::load_model_on_device(&repo, device).map_err(|e| e.to_string())?;
 
     if !QUIET.load(Ordering::Relaxed) {
         eprintln!(
@@ -1466,25 +1410,15 @@ pub fn try_load_stt_with_options(options: SttLoadOptions) -> Result<voice_stt::S
 
 /// Run transcription on recorded audio with silence trimming.
 pub(crate) fn transcribe_samples(
-    model: &mut voice_stt::SttModel,
+    model: &mut voice_stt::WhisperModel,
     samples: &[f32],
     sample_rate: u32,
 ) -> Option<voice_stt::TranscribeResult> {
     transcribe_samples_inner(model, samples, sample_rate, true)
 }
 
-/// Run transcription on recorded audio with silence trimming, suppressing
-/// best-effort partial failures.
-pub(crate) fn transcribe_samples_best_effort(
-    model: &mut voice_stt::SttModel,
-    samples: &[f32],
-    sample_rate: u32,
-) -> Option<voice_stt::TranscribeResult> {
-    transcribe_samples_inner(model, samples, sample_rate, false)
-}
-
 fn transcribe_samples_inner(
-    model: &mut voice_stt::SttModel,
+    model: &mut voice_stt::WhisperModel,
     samples: &[f32],
     sample_rate: u32,
     report_failures: bool,
@@ -1529,12 +1463,8 @@ fn transcribe_samples_inner(
 /// Record from mic (manual stop), transcribe, print result.
 ///
 /// Entry point for `voice listen`.
-pub fn listen_and_transcribe() {
-    listen_and_transcribe_with_options(SttLoadOptions::default());
-}
-
-pub fn listen_and_transcribe_with_options(options: SttLoadOptions) {
-    let mut model = load_stt_with_options(options);
+pub fn listen_and_transcribe(model_override: Option<&str>) {
+    let mut model = load_stt_model(model_override);
 
     let (samples, sample_rate) = match record_until_interrupt() {
         Ok(r) => r,
@@ -1563,10 +1493,10 @@ pub fn listen_and_transcribe_with_options(options: SttLoadOptions) {
 
 /// Record from mic (VAD auto-stop), transcribe, return result.
 ///
-/// Used by the JSON-RPC `listen` method. Returns `None` if no speech
-/// was detected or transcription failed.
+/// Used by `voice converse` and the JSON-RPC `listen` method. Returns `None`
+/// if no speech was detected or transcription failed.
 pub fn listen_and_transcribe_vad(
-    model: &mut voice_stt::SttModel,
+    model: &mut voice_stt::WhisperModel,
     max_duration_ms: u64,
     silence_timeout_ms: u64,
     silence_threshold: f32,
@@ -1598,7 +1528,7 @@ pub fn listen_and_transcribe_vad(
 ///
 /// The mic stays open after recording — caller retains ownership.
 pub fn listen_and_transcribe_vad_warm(
-    model: &mut voice_stt::SttModel,
+    model: &mut voice_stt::WhisperModel,
     warm_mic: &WarmMic,
     max_duration_ms: u64,
     silence_timeout_ms: u64,
@@ -1629,13 +1559,9 @@ pub fn listen_and_transcribe_vad_warm(
 
 /// Transcribe an audio file and print the result.
 ///
-/// Entry point for `voice --transcribe <file>`.
-pub fn transcribe_file(path: &Path) {
-    transcribe_file_with_options(path, SttLoadOptions::default());
-}
-
-pub fn transcribe_file_with_options(path: &Path, options: SttLoadOptions) {
-    let mut model = load_stt_with_options(options);
+/// Entry point for `voice transcribe <file>`.
+pub fn transcribe_file(path: &Path, model_override: Option<&str>) {
+    let mut model = load_stt_model(model_override);
 
     if !QUIET.load(Ordering::Relaxed) {
         eprintln!("Transcribing: {}", path.display());

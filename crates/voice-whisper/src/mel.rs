@@ -51,6 +51,31 @@ pub fn pcm_to_mel(
     )
 }
 
+/// Convert a single audio chunk (up to 30s, mono f32 at 16kHz) to a fixed-size
+/// Whisper mel spectrogram tensor of shape `(1, num_mel_bins, num_frames)`.
+pub fn pcm_to_mel_chunk(
+    config: &Config,
+    samples: &[f32],
+    mel_filters: &[f32],
+    num_frames: usize,
+    device: &Device,
+) -> candle_core::Result<Tensor> {
+    let mel = pcm_to_mel(config, samples, mel_filters, device)?;
+    let (_, _, frames) = mel.dims3()?;
+    if frames > num_frames {
+        mel.narrow(2, 0, num_frames)
+    } else if frames < num_frames {
+        let pad = Tensor::zeros(
+            (1, config.num_mel_bins, num_frames - frames),
+            candle_core::DType::F32,
+            device,
+        )?;
+        Tensor::cat(&[&mel, &pad], 2)
+    } else {
+        Ok(mel)
+    }
+}
+
 /// GPU-accelerated mel spectrogram using DFT matrix multiplication.
 ///
 /// Precomputes the DFT basis, Hanning window, and mel filterbank as GPU
@@ -120,12 +145,52 @@ impl GpuMelSpec {
         })
     }
 
+    /// Compute mel spectrogram on GPU for a single chunk, returning exactly
+    /// `num_frames` frames (typically `N_FRAMES = 3000` for 30s Whisper windows).
+    pub fn compute_fixed(&self, samples: &[f32], num_frames: usize) -> candle_core::Result<Tensor> {
+        let n_fft = N_FFT;
+        let hop = HOP_LENGTH;
+
+        let total_samples = num_frames * hop + n_fft;
+        let mut padded = vec![0.0f32; total_samples];
+        let copy_len = samples.len().min(total_samples);
+        padded[..copy_len].copy_from_slice(&samples[..copy_len]);
+
+        let mut frames_data = vec![0.0f32; num_frames * n_fft];
+        for i in 0..num_frames {
+            let offset = i * hop;
+            let end = (offset + n_fft).min(padded.len());
+            let len = end - offset;
+            frames_data[i * n_fft..i * n_fft + len].copy_from_slice(&padded[offset..offset + len]);
+        }
+
+        let frames = Tensor::from_vec(frames_data, (num_frames, n_fft), &self.device)?;
+        let frames = frames.broadcast_mul(&self.hann_window)?;
+
+        let real_part = frames.matmul(&self.dft_real)?;
+        let imag_part = frames.matmul(&self.dft_imag)?;
+        let magnitude_sq = (real_part.sqr()? + imag_part.sqr()?)?;
+        let mel = magnitude_sq.matmul(&self.mel_filters.t()?)?;
+
+        let mel = mel.clamp(1e-10f32, f32::MAX)?;
+        let mel = (mel.log()? / f64::from(10.0f32.ln()))?;
+
+        let mel_max = mel
+            .max(candle_core::D::Minus1)?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        let mmax = mel_max - 8.0;
+        let mel = mel.clamp(mmax, f32::MAX)?;
+        let mel = ((mel / 4.0)? + 1.0)?;
+
+        mel.t()?.unsqueeze(0)
+    }
+
     /// Compute mel spectrogram on GPU.
     ///
     /// Input: mono f32 samples at 16kHz.
     /// Output: tensor of shape `(1, num_mel_bins, num_frames)`.
     pub fn compute(&self, samples: &[f32]) -> candle_core::Result<Tensor> {
-        let n_fft = N_FFT;
         let hop = HOP_LENGTH;
 
         // Calculate number of frames with padding (match CPU implementation)
@@ -137,60 +202,7 @@ impl GpuMelSpec {
             n_len
         };
         let n_len = n_len + pad;
-
-        // Pad samples
-        let total_samples = n_len * hop + n_fft;
-        let mut padded = vec![0.0f32; total_samples];
-        let copy_len = samples.len().min(total_samples);
-        padded[..copy_len].copy_from_slice(&samples[..copy_len]);
-
-        // Frame the audio into overlapping windows: [num_frames, N_FFT]
-        // This is done on CPU since it's just index reshuffling
-        let num_frames = n_len;
-        let mut frames_data = vec![0.0f32; num_frames * n_fft];
-        for i in 0..num_frames {
-            let offset = i * hop;
-            let end = (offset + n_fft).min(padded.len());
-            let len = end - offset;
-            frames_data[i * n_fft..i * n_fft + len].copy_from_slice(&padded[offset..offset + len]);
-        }
-
-        // Upload frames to GPU: [num_frames, N_FFT]
-        let frames = Tensor::from_vec(frames_data, (num_frames, n_fft), &self.device)?;
-
-        // Apply Hanning window (broadcast multiply)
-        let frames = frames.broadcast_mul(&self.hann_window)?;
-
-        // DFT via matrix multiply — all on GPU
-        // real_part = frames @ dft_real  → [num_frames, n_freq]
-        // imag_part = frames @ dft_imag  → [num_frames, n_freq]
-        let real_part = frames.matmul(&self.dft_real)?;
-        let imag_part = frames.matmul(&self.dft_imag)?;
-
-        // Power spectrum: real² + imag²
-        let magnitude_sq = (real_part.sqr()? + imag_part.sqr()?)?;
-
-        // Mel filterbank: [num_frames, n_freq] @ [n_freq, num_mel_bins] → [num_frames, num_mel_bins]
-        let mel = magnitude_sq.matmul(&self.mel_filters.t()?)?;
-
-        // Log scale: log10(max(mel, 1e-10))
-        let mel = mel.clamp(1e-10f32, f32::MAX)?;
-        // log10(x) = ln(x) / ln(10)
-        let mel = (mel.log()? / f64::from(10.0f32.ln()))?;
-
-        // Normalize: mmax = max(mel) - 8, mel = max(mel, mmax) / 4 + 1
-        let mel_max = mel
-            .max(candle_core::D::Minus1)?
-            .max(0)?
-            .to_scalar::<f32>()?;
-        let mmax = mel_max - 8.0;
-        let mel = mel.clamp(mmax, f32::MAX)?;
-        let mel = ((mel / 4.0)? + 1.0)?;
-
-        // Transpose to [1, num_mel_bins, num_frames] for Whisper encoder
-        let mel = mel.t()?.unsqueeze(0)?;
-
-        Ok(mel)
+        self.compute_fixed(samples, n_len)
     }
 }
 

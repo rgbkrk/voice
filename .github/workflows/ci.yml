@@ -64,3 +64,9 @@ jobs:
       - run: cargo test --workspace
 
       - run: cargo build -p voice
+
+  check:
+    needs: [check-macos, check-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "All platform checks passed."

@@ -146,6 +146,10 @@ impl<V: FrameVad, T: TurnClassifier> TurnEndpointDetector<V, T> {
         self.speech_started
     }
 
+    pub fn last_vad_prob(&self) -> f32 {
+        self.last_vad_prob
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.vad.reset_state()?;
         self.pending_16k.clear();

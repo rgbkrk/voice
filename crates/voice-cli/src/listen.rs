@@ -539,6 +539,7 @@ impl WarmMic {
         let start_time = Instant::now();
         let max_dur = Duration::from_millis(max_duration_ms);
         let mut cursor = 0usize;
+        let mut max_vad_prob = 0.0f32;
 
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
@@ -567,6 +568,7 @@ impl WarmMic {
                 let action = detector
                     .push_samples_16khz(&chunk_16k)
                     .map_err(|e| format!("VAD inference error: {e}"))?;
+                max_vad_prob = max_vad_prob.max(detector.last_vad_prob());
 
                 match action {
                     voice_vad::EndpointAction::SpeechStarted => {
@@ -598,11 +600,18 @@ impl WarmMic {
 
         play_dong_async();
 
+        let samples = self.buffer.lock().unwrap().clone();
         if !detector.speech_detected() {
+            if !QUIET.load(Ordering::Relaxed) {
+                let peak = samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                eprintln!(
+                    "No speech detected (max_vad_prob={max_vad_prob:.3}, peak={peak:.6}, samples={}).",
+                    samples.len()
+                );
+            }
             return Ok((Vec::new(), self.sample_rate));
         }
 
-        let samples = self.buffer.lock().unwrap().clone();
         log_recording_stats(&samples, self.sample_rate);
         maybe_save_recording(&samples, self.sample_rate);
         Ok((samples, self.sample_rate))

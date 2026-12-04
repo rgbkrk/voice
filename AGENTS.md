@@ -12,6 +12,7 @@ A pure-Rust local TTS and STT toolkit implementing [Kokoro-82M](https://huggingf
 | `crates/voice-tts/` | High-level Kokoro TTS API — model loading, 7 embedded voices, voice catalog |
 | `crates/voice-g2p/` | English G2P — misaki dictionary, embedded perceptron POS tagger, espeak-ng fallback |
 | `crates/voice-whisper/` | Whisper STT backend — pause-aware chunking, GPU/CPU mel spectrogram, KV-cached decoding, compression-ratio fallback |
+| `crates/voice-vad/` | Pure-Candle Silero VAD v5 + Pipecat Smart Turn v3.2 semantic end-of-turn detection and speech trimming |
 | `crates/voice-stt/` | High-level STT API — Whisper model loading, per-machine defaults, audio file decoding, resampling |
 | `crates/voice-audio/` | Shared audio helpers — WAV, Ogg/Opus, speed scaling, `InterleavedMonoMixer` |
 | `crates/voice-cli/` | `voice` CLI binary (`main.rs`, `audio_lock.rs`, `text.rs`, `listen.rs`, `mcp.rs`, `jsonrpc.rs`) |

@@ -1,0 +1,23 @@
+[package]
+name = "voice-vad"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Candle neural VAD (Silero VAD v5) and semantic end-of-turn detection (Pipecat Smart Turn v3)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rgbkrk/voice"
+keywords = ["vad", "silero", "smart-turn", "candle", "speech"]
+categories = ["multimedia::audio", "science"]
+
+[dependencies]
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+hf-hub = { workspace = true }
+safetensors = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { workspace = true, features = ["metal"] }
+candle-nn = { workspace = true, features = ["metal"] }
+
+[dev-dependencies]
+hound = { workspace = true }

@@ -34,6 +34,78 @@ use voice_audio::InterleavedMonoMixer;
 use crate::{INTERRUPTED, QUIET};
 
 const MIC_OPEN_TIMEOUT_MS: u64 = 8_000;
+/// Bluetooth Hands-Free Profile (HFP) negotiates <= 24 kHz (mSBC/LC3), whereas
+/// A2DP and built-in macOS audio run at 44.1 / 48 kHz.
+const HFP_CLASS_MAX_HZ: u32 = 24_000;
+/// Maximum wait for live PCM samples to start arriving after opening a mic.
+const MIC_READY_TIMEOUT_MS: u64 = 1_500;
+/// Extra Bluetooth SCO settle time when the mic opens in the HFP rate band.
+const HFP_SETTLE_MS: u64 = 200;
+/// Echo decay window after the ready ding before clearing the pre-speech buffer.
+const DING_ECHO_TAIL_MS: u64 = 80;
+
+/// Neural VAD + semantic turn detector used for interactive listening.
+pub type NeuralVad = voice_vad::TurnEndpointDetector<voice_vad::SileroVad, voice_vad::SmartTurnV3>;
+
+/// Load Silero VAD v5 and optionally Pipecat Smart Turn v3.2.
+///
+/// Returns `Err` if weights cannot be loaded (e.g. offline first run) so callers
+/// can fall back cleanly to energy-threshold VAD.
+pub fn try_load_neural_vad(use_smart_turn: bool, max_pause_ms: u64) -> Result<NeuralVad, String> {
+    let silero =
+        voice_vad::SileroVad::load_default().map_err(|e| format!("Silero VAD load failed: {e}"))?;
+    let turn = if use_smart_turn {
+        match voice_vad::SmartTurnV3::load_default() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                if !QUIET.load(Ordering::Relaxed) {
+                    eprintln!("Smart Turn unavailable ({e}); using Silero VAD with fixed pause.");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let config = voice_vad::EndpointConfig {
+        max_pause_ms,
+        ..Default::default()
+    };
+    Ok(voice_vad::TurnEndpointDetector::new(silero, turn, config))
+}
+
+fn default_output_rate() -> Option<u32> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let host = rodio::cpal::default_host();
+    let device = host.default_output_device()?;
+    let config = device.default_output_config().ok()?;
+    Some(config.sample_rate())
+}
+
+/// Wait briefly if the default output device is transiently stuck in the
+/// Bluetooth HFP rate band (<= 24 kHz) right after a mic stream closed so macOS
+/// finishes switching back to A2DP before TTS audio playback begins.
+pub fn wait_for_stable_output_rate() {
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const TIMEOUT: Duration = Duration::from_millis(2_000);
+
+    match default_output_rate() {
+        Some(rate) if rate > HFP_CLASS_MAX_HZ => return,
+        None => return,
+        _ => {}
+    }
+
+    let started = Instant::now();
+    while started.elapsed() < TIMEOUT && !INTERRUPTED.load(Ordering::Relaxed) {
+        std::thread::sleep(POLL_INTERVAL);
+        match default_output_rate() {
+            Some(rate) if rate > HFP_CLASS_MAX_HZ => return,
+            None => return,
+            _ => {}
+        }
+    }
+}
 
 // ── Sound configuration ───────────────────────────────────────────────
 
@@ -377,9 +449,144 @@ impl WarmMic {
         })
     }
 
+    /// Open the mic, start buffering, and wait until live audio frames are
+    /// flowing from the hardware before returning.
+    ///
+    /// On Bluetooth headphones (e.g. AirPods), opening the mic triggers an
+    /// A2DP → HFP profile switch that takes ~400–1200 ms. Waiting for live
+    /// frames (plus a short HFP settle window when sample_rate <= 24 kHz)
+    /// ensures the mic is genuinely ready BEFORE the start ding plays so the
+    /// user's first words are never clipped.
+    pub fn open_and_ready() -> Result<Self, String> {
+        let mic = Self::open()?;
+        mic.wait_until_live();
+        Ok(mic)
+    }
+
+    /// Block until at least ~100 ms of PCM samples have arrived from the input
+    /// stream (bounded by `MIC_READY_TIMEOUT_MS`), plus a brief Bluetooth HFP
+    /// settle pause when running in the `<= 24 kHz` HFP rate band.
+    pub fn wait_until_live(&self) {
+        let target_samples = (self.sample_rate as usize / 10).max(160); // ~100 ms
+        let deadline = Instant::now() + Duration::from_millis(MIC_READY_TIMEOUT_MS);
+        while Instant::now() < deadline && !INTERRUPTED.load(Ordering::Relaxed) {
+            if self.buffer.lock().unwrap().len() >= target_samples {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        if self.sample_rate <= HFP_CLASS_MAX_HZ && !INTERRUPTED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(HFP_SETTLE_MS));
+        }
+    }
+
+    /// Play the start-of-listening ding over the already-live audio link, let
+    /// the short ding echo tail decay, and clear any pre-ding audio so capture
+    /// starts cleanly on the user's voice.
+    pub fn signal_ready_and_clear(&self) {
+        play_ding();
+        if !INTERRUPTED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(DING_ECHO_TAIL_MS));
+        }
+        self.clear();
+    }
+
     /// Clear the audio buffer, discarding any previously captured audio.
     pub fn clear(&self) {
         self.buffer.lock().unwrap().clear();
+    }
+
+    /// Record with neural Silero VAD v5 + optional Smart Turn v3.2 semantic
+    /// end-of-turn detection using this already-ready warm mic.
+    ///
+    /// Plays the ready ding *after* the mic is live, requires zero noise-floor
+    /// calibration delay, ignores ambient hum/clicks, and stops in ~320 ms on
+    /// completed turns while holding open on mid-thought pauses.
+    pub fn record_neural_vad(
+        &self,
+        detector: &mut NeuralVad,
+        max_duration_ms: u64,
+    ) -> Result<(Vec<f32>, u32), String> {
+        detector
+            .reset()
+            .map_err(|e| format!("VAD reset failed: {e}"))?;
+
+        self.signal_ready_and_clear();
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("Listening ({}Hz, neural VAD)...", self.sample_rate);
+        }
+
+        let start_time = Instant::now();
+        let max_dur = Duration::from_millis(max_duration_ms);
+        let mut cursor = 0usize;
+
+        loop {
+            if INTERRUPTED.load(Ordering::Relaxed) {
+                break;
+            }
+            if start_time.elapsed() >= max_dur {
+                if !QUIET.load(Ordering::Relaxed) {
+                    eprintln!("Max recording duration reached.");
+                }
+                break;
+            }
+
+            let new_samples = {
+                let guard = self.buffer.lock().unwrap();
+                if guard.len() > cursor {
+                    let slice = guard[cursor..].to_vec();
+                    cursor = guard.len();
+                    slice
+                } else {
+                    Vec::new()
+                }
+            };
+
+            if !new_samples.is_empty() {
+                let chunk_16k = voice_vad::resample_to_16khz(&new_samples, self.sample_rate);
+                let action = detector
+                    .push_samples_16khz(&chunk_16k)
+                    .map_err(|e| format!("VAD inference error: {e}"))?;
+
+                match action {
+                    voice_vad::EndpointAction::SpeechStarted => {
+                        if !QUIET.load(Ordering::Relaxed) {
+                            eprintln!("Speech detected...");
+                        }
+                    }
+                    voice_vad::EndpointAction::TurnComplete {
+                        pause_ms,
+                        turn_probability,
+                    } => {
+                        if !QUIET.load(Ordering::Relaxed) {
+                            match turn_probability {
+                                Some(p) => eprintln!(
+                                    "Turn complete (p={p:.2}, pause={pause_ms}ms), stopping."
+                                ),
+                                None => eprintln!("Silence detected ({pause_ms}ms), stopping."),
+                            }
+                        }
+                        break;
+                    }
+                    voice_vad::EndpointAction::WaitingForSpeech
+                    | voice_vad::EndpointAction::Continue { .. } => {}
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        play_dong();
+
+        if !detector.speech_detected() {
+            return Ok((Vec::new(), self.sample_rate));
+        }
+
+        let samples = self.buffer.lock().unwrap().clone();
+        log_recording_stats(&samples, self.sample_rate);
+        maybe_save_recording(&samples, self.sample_rate);
+        Ok((samples, self.sample_rate))
     }
 
     /// Record with VAD using this warm mic. Plays ding, clears buffer,
@@ -420,14 +627,11 @@ impl WarmMic {
     where
         F: FnMut(VadProgressSnapshot) -> Result<(), String>,
     {
-        play_ding();
+        self.signal_ready_and_clear();
         if !QUIET.load(Ordering::Relaxed) {
             eprintln!("Listening...");
             eprintln!("Recording from: warm mic ({}Hz)", self.sample_rate);
         }
-
-        // Clear buffer — discard audio from before this recording
-        self.clear();
 
         // Adaptive noise floor calibration
         let adaptive_threshold = if calibration_ms > 0 {
@@ -678,35 +882,19 @@ fn log_recording_stats(samples: &[f32], sample_rate: u32) {
 
 /// Record audio from the default input device until Enter or Ctrl+C.
 ///
-/// Returns mono f32 samples at the device's native sample rate, plus the rate.
+/// Opens and settles the microphone *before* playing the ready ding so
+/// Bluetooth headsets complete their A2DP → HFP transition before the user
+/// begins speaking.
 pub fn record_until_interrupt() -> Result<(Vec<f32>, u32), String> {
-    // Ding before mic so Bluetooth users hear the "ready" signal
-    play_ding();
-
-    let (name, sample_rate, mic) = open_mic()?;
-
-    if !QUIET.load(Ordering::Relaxed) {
-        eprintln!("Recording from: {name} ({sample_rate}Hz)");
-    }
-
-    let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let peak = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let channels = mic.config().channel_count.get();
-
-    let mic_thread = start_mic_drain(
-        mic,
-        Arc::clone(&buffer),
-        Arc::clone(&peak),
-        Arc::clone(&stop),
-        channels,
-    );
+    let warm_mic = WarmMic::open_and_ready()?;
+    let sample_rate = warm_mic.sample_rate;
+    warm_mic.signal_ready_and_clear();
 
     if !QUIET.load(Ordering::Relaxed) {
+        eprintln!("Recording from: default ({sample_rate}Hz)");
         eprintln!("Press Enter or Ctrl+C to stop recording...");
     }
 
-    // Wait for Enter key or Ctrl+C
     let enter_pressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let enter_clone = Arc::clone(&enter_pressed);
 
@@ -723,154 +911,11 @@ pub fn record_until_interrupt() -> Result<(Vec<f32>, u32), String> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = mic_thread.join();
+    let samples = warm_mic.buffer.lock().unwrap().clone();
+    drop(warm_mic);
     drop(stdin_thread);
     play_dong();
 
-    let samples = match Arc::try_unwrap(buffer) {
-        Ok(mutex) => mutex.into_inner().unwrap(),
-        Err(arc) => arc.lock().unwrap().clone(),
-    };
-    log_recording_stats(&samples, sample_rate);
-    maybe_save_recording(&samples, sample_rate);
-
-    Ok((samples, sample_rate))
-}
-
-/// Record audio with voice activity detection (auto-stop on silence).
-///
-/// Plays a ding, starts recording, waits for speech to begin, then
-/// auto-stops after `silence_timeout_ms` of silence following speech.
-/// Also stops on `INTERRUPTED` flag (Ctrl+C / cancel) or `max_duration_ms`.
-///
-/// Returns mono f32 samples at the device's native sample rate, plus the rate.
-pub fn record_with_vad(
-    max_duration_ms: u64,
-    silence_timeout_ms: u64,
-    silence_threshold: f32,
-    noise_multiplier: f32,
-    calibration_ms: u64,
-) -> Result<(Vec<f32>, u32), String> {
-    // Play ding BEFORE opening mic. On Bluetooth (AirPods), opening the
-    // mic triggers an HFP profile switch that can swallow audio output.
-    // Playing first ensures the user hears the "ready" signal.
-    play_ding();
-    if !QUIET.load(Ordering::Relaxed) {
-        eprintln!("Listening...");
-    }
-
-    let (name, sample_rate, mic) = open_mic()?;
-
-    if !QUIET.load(Ordering::Relaxed) {
-        eprintln!("Recording from: {name} ({sample_rate}Hz)");
-    }
-
-    let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-    let recent_peak = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let channels = mic.config().channel_count.get();
-
-    let mic_thread = start_mic_drain(
-        mic,
-        Arc::clone(&buffer),
-        Arc::clone(&recent_peak),
-        Arc::clone(&stop),
-        channels,
-    );
-
-    // Adaptive noise floor calibration
-    let adaptive_threshold = if calibration_ms > 0 {
-        let cal_start = std::time::Instant::now();
-        let calibration_duration = std::time::Duration::from_millis(calibration_ms);
-        let mut max_ambient_peak: f32 = 0.0;
-
-        while cal_start.elapsed() < calibration_duration {
-            if INTERRUPTED.load(Ordering::Relaxed) {
-                stop.store(true, Ordering::SeqCst);
-                let _ = mic_thread.join();
-                let samples = match Arc::try_unwrap(buffer) {
-                    Ok(mutex) => mutex.into_inner().unwrap(),
-                    Err(arc) => arc.lock().unwrap().clone(),
-                };
-                return Ok((samples, sample_rate));
-            }
-            let peak_bits = recent_peak.load(Ordering::Relaxed);
-            let current_peak = f32::from_bits(peak_bits);
-            max_ambient_peak = max_ambient_peak.max(current_peak);
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-
-        let threshold = (max_ambient_peak * noise_multiplier).max(silence_threshold);
-
-        if !QUIET.load(Ordering::Relaxed) {
-            eprintln!(
-                "Noise floor: {:.4}, threshold: {:.4} (×{:.1})",
-                max_ambient_peak, threshold, noise_multiplier
-            );
-        }
-
-        threshold
-    } else {
-        silence_threshold
-    };
-
-    // VAD state machine
-    let mut speech_started = false;
-    let mut silence_start: Option<std::time::Instant> = None;
-    let start_time = std::time::Instant::now();
-    let max_dur = std::time::Duration::from_millis(max_duration_ms);
-    let silence_dur = std::time::Duration::from_millis(silence_timeout_ms);
-
-    loop {
-        if INTERRUPTED.load(Ordering::Relaxed) {
-            break;
-        }
-
-        if start_time.elapsed() >= max_dur {
-            if !QUIET.load(Ordering::Relaxed) {
-                eprintln!("Max recording duration reached.");
-            }
-            break;
-        }
-
-        let peak_bits = recent_peak.load(Ordering::Relaxed);
-        let current_peak = f32::from_bits(peak_bits);
-        let is_speech = current_peak > adaptive_threshold;
-
-        if is_speech {
-            if !speech_started {
-                speech_started = true;
-                if !QUIET.load(Ordering::Relaxed) {
-                    eprintln!("Speech detected...");
-                }
-            }
-            silence_start = None;
-        } else if speech_started {
-            if silence_start.is_none() {
-                silence_start = Some(std::time::Instant::now());
-            }
-            if let Some(ss) = silence_start {
-                if ss.elapsed() >= silence_dur {
-                    if !QUIET.load(Ordering::Relaxed) {
-                        eprintln!("Silence detected, stopping recording.");
-                    }
-                    break;
-                }
-            }
-        }
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-
-    stop.store(true, Ordering::SeqCst);
-    let _ = mic_thread.join();
-    play_dong();
-
-    let samples = match Arc::try_unwrap(buffer) {
-        Ok(mutex) => mutex.into_inner().unwrap(),
-        Err(arc) => arc.lock().unwrap().clone(),
-    };
     log_recording_stats(&samples, sample_rate);
     maybe_save_recording(&samples, sample_rate);
 
@@ -913,9 +958,6 @@ pub fn record_continuous(
     noise_multiplier: f32,
     calibration_ms: u64,
 ) -> Result<(mpsc::Receiver<Segment>, u32, RecordingHandle), String> {
-    // Ding before mic so Bluetooth users hear it
-    play_ding();
-
     let (name, sample_rate, mic) = open_mic()?;
 
     if !QUIET.load(Ordering::Relaxed) {
@@ -934,6 +976,24 @@ pub fn record_continuous(
         Arc::clone(&stop),
         channels,
     );
+
+    // Wait until live samples flow (Bluetooth HFP settle) BEFORE playing the ready ding.
+    let target_samples = (sample_rate as usize / 10).max(160);
+    let ready_deadline = Instant::now() + Duration::from_millis(MIC_READY_TIMEOUT_MS);
+    while Instant::now() < ready_deadline && !INTERRUPTED.load(Ordering::Relaxed) {
+        if segment_buffer.lock().unwrap().len() >= target_samples {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if sample_rate <= HFP_CLASS_MAX_HZ && !INTERRUPTED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(HFP_SETTLE_MS));
+    }
+    play_ding();
+    if !INTERRUPTED.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(DING_ECHO_TAIL_MS));
+    }
+    segment_buffer.lock().unwrap().clear();
 
     let (tx, rx) = mpsc::channel::<Segment>();
 
@@ -1414,18 +1474,36 @@ pub(crate) fn transcribe_samples(
     samples: &[f32],
     sample_rate: u32,
 ) -> Option<voice_stt::TranscribeResult> {
-    transcribe_samples_inner(model, samples, sample_rate, true)
+    transcribe_samples_inner(model, samples, sample_rate, None, true)
+}
+
+fn transcribe_samples_with_vad(
+    model: &mut voice_stt::WhisperModel,
+    samples: &[f32],
+    sample_rate: u32,
+    vad: Option<&mut voice_vad::SileroVad>,
+) -> Option<voice_stt::TranscribeResult> {
+    transcribe_samples_inner(model, samples, sample_rate, vad, true)
 }
 
 fn transcribe_samples_inner(
     model: &mut voice_stt::WhisperModel,
     samples: &[f32],
     sample_rate: u32,
+    vad: Option<&mut voice_vad::SileroVad>,
     report_failures: bool,
 ) -> Option<voice_stt::TranscribeResult> {
-    // Trim leading/trailing silence
+    // Trim leading/trailing silence (prefer neural Silero VAD with 200ms padding when available).
     let original_len = samples.len();
-    let trimmed = trim_silence(samples, sample_rate);
+    let trimmed = if let Some(silero) = vad {
+        match silero.speech_bounds(samples, sample_rate, 0.35, 200) {
+            Ok(Some((start, end))) => samples[start..end].to_vec(),
+            Ok(None) => Vec::new(),
+            Err(_) => trim_silence(samples, sample_rate),
+        }
+    } else {
+        trim_silence(samples, sample_rate)
+    };
     let trimmed_duration = trimmed.len() as f32 / sample_rate as f32;
 
     if report_failures && !QUIET.load(Ordering::Relaxed) && trimmed.len() < original_len {
@@ -1493,56 +1571,66 @@ pub fn listen_and_transcribe(model_override: Option<&str>) {
 
 /// Record from mic (VAD auto-stop), transcribe, return result.
 ///
-/// Used by `voice converse` and the JSON-RPC `listen` method. Returns `None`
-/// if no speech was detected or transcription failed.
+/// Opens and readies the mic *before* playing the ding (Bluetooth HFP safe).
+/// Uses Silero VAD v5 + Smart Turn v3.2 when `neural_vad` is `Some`, falling
+/// back to energy-threshold VAD when `None`.
+#[allow(clippy::too_many_arguments)]
 pub fn listen_and_transcribe_vad(
     model: &mut voice_stt::WhisperModel,
+    neural_vad: Option<&mut NeuralVad>,
     max_duration_ms: u64,
     silence_timeout_ms: u64,
     silence_threshold: f32,
     noise_multiplier: f32,
     calibration_ms: u64,
 ) -> Option<voice_stt::TranscribeResult> {
-    let (samples, sample_rate) = match record_with_vad(
-        max_duration_ms,
-        silence_timeout_ms,
-        silence_threshold,
-        noise_multiplier,
-        calibration_ms,
-    ) {
-        Ok(r) => r,
+    let warm_mic = match WarmMic::open_and_ready() {
+        Ok(m) => m,
         Err(e) => {
             eprintln!("Recording failed: {e}");
             return None;
         }
     };
 
-    if INTERRUPTED.load(Ordering::Relaxed) || samples.is_empty() {
-        return None;
-    }
-
-    transcribe_samples(model, &samples, sample_rate)
+    listen_and_transcribe_vad_warm(
+        model,
+        &warm_mic,
+        neural_vad,
+        max_duration_ms,
+        silence_timeout_ms,
+        silence_threshold,
+        noise_multiplier,
+        calibration_ms,
+    )
 }
 
-/// Like `listen_and_transcribe_vad` but uses a pre-warmed mic.
+/// Like `listen_and_transcribe_vad` but reuses an already-open `WarmMic`.
 ///
 /// The mic stays open after recording — caller retains ownership.
+#[allow(clippy::too_many_arguments)]
 pub fn listen_and_transcribe_vad_warm(
     model: &mut voice_stt::WhisperModel,
     warm_mic: &WarmMic,
+    mut neural_vad: Option<&mut NeuralVad>,
     max_duration_ms: u64,
     silence_timeout_ms: u64,
     silence_threshold: f32,
     noise_multiplier: f32,
     calibration_ms: u64,
 ) -> Option<voice_stt::TranscribeResult> {
-    let (samples, sample_rate) = match warm_mic.record_vad(
-        max_duration_ms,
-        silence_timeout_ms,
-        silence_threshold,
-        noise_multiplier,
-        calibration_ms,
-    ) {
+    let recorded = if let Some(detector) = neural_vad.as_deref_mut() {
+        warm_mic.record_neural_vad(detector, max_duration_ms)
+    } else {
+        warm_mic.record_vad(
+            max_duration_ms,
+            silence_timeout_ms,
+            silence_threshold,
+            noise_multiplier,
+            calibration_ms,
+        )
+    };
+
+    let (samples, sample_rate) = match recorded {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Recording failed: {e}");
@@ -1554,7 +1642,12 @@ pub fn listen_and_transcribe_vad_warm(
         return None;
     }
 
-    transcribe_samples(model, &samples, sample_rate)
+    transcribe_samples_with_vad(
+        model,
+        &samples,
+        sample_rate,
+        neural_vad.map(|d| d.vad_mut()),
+    )
 }
 
 /// Transcribe an audio file and print the result.

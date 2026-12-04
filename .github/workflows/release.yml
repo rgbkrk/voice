@@ -150,6 +150,7 @@ jobs:
           publish voice-g2p
           publish voice-kokoro
           publish voice-whisper
+          publish voice-vad
           publish voice-tts
           publish voice-stt
           publish voice

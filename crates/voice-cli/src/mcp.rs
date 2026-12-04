@@ -150,6 +150,9 @@ struct Session {
     phoneme_overrides: HashMap<String, String>,
     voice_cache: HashMap<String, candle_core::Tensor>,
     stt_model: Option<voice_stt::WhisperModel>,
+    /// Lazily-loaded Silero VAD v5 + Smart Turn v3.2 detector.
+    vad_detector: Option<listen::NeuralVad>,
+    vad_attempted: bool,
     /// Persistent mic — kept open across calls to avoid Bluetooth HFP switches.
     warm_mic: Option<listen::WarmMic>,
     mem_stats: bool,
@@ -206,6 +209,8 @@ pub fn run(config: ServerConfig) {
         phoneme_overrides,
         voice_cache,
         stt_model: None,
+        vad_detector: None,
+        vad_attempted: false,
         warm_mic: None,
         mem_stats: config.mem_stats,
     };
@@ -712,9 +717,22 @@ fn voice_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
         }
     }
 
+    // Lazily load neural VAD (Silero v5 + Smart Turn v3.2) once per session.
+    if !session.vad_attempted {
+        session.vad_attempted = true;
+        match listen::try_load_neural_vad(true, silence_timeout) {
+            Ok(detector) => session.vad_detector = Some(detector),
+            Err(e) => {
+                if !QUIET.load(Ordering::Relaxed) {
+                    eprintln!("Neural VAD unavailable ({e}); using energy VAD.");
+                }
+            }
+        }
+    }
+
     // Open warm mic on first listen call — stays open for the session
     if session.warm_mic.is_none() {
-        match listen::WarmMic::open() {
+        match listen::WarmMic::open_and_ready() {
             Ok(mic) => {
                 if !QUIET.load(Ordering::Relaxed) {
                     eprintln!("Mic opened (persistent for session).");
@@ -728,6 +746,7 @@ fn voice_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
     }
 
     let stt_model = session.stt_model.as_mut().unwrap();
+    let vad_detector = session.vad_detector.as_mut();
 
     let started = Instant::now();
 
@@ -735,6 +754,7 @@ fn voice_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
         listen::listen_and_transcribe_vad_warm(
             stt_model,
             warm_mic,
+            vad_detector,
             max_duration,
             silence_timeout,
             threshold,
@@ -744,6 +764,7 @@ fn voice_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
     } else {
         listen::listen_and_transcribe_vad(
             stt_model,
+            vad_detector,
             max_duration,
             silence_timeout,
             threshold,
@@ -1049,6 +1070,9 @@ fn stream_chunks(
 ) -> Result<(), RpcErr> {
     use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, Player};
 
+    if session.warm_mic.is_none() {
+        listen::wait_for_stable_output_rate();
+    }
     let mut stream =
         DeviceSinkBuilder::open_default_sink().map_err(|e| RpcErr::internal(e.to_string()))?;
     stream.log_on_drop(false);

@@ -165,11 +165,20 @@ struct ConverseArgs {
     #[arg(long, default_value_t = 60_000)]
     max_duration: u64,
 
-    /// Silence duration after speech before stopping, in milliseconds
-    #[arg(long, default_value_t = 1_500)]
+    /// Maximum silence ceiling after speech before stopping, in milliseconds
+    /// (with Smart Turn enabled, completed turns stop in ~320 ms automatically)
+    #[arg(long, default_value_t = 2_200)]
     silence_timeout: u64,
 
-    /// Minimum peak amplitude threshold for VAD
+    /// Disable Smart Turn v3 semantic end-of-turn detection (use Silero VAD + fixed silence timeout)
+    #[arg(long)]
+    no_smart_turn: bool,
+
+    /// Fall back to classic amplitude-threshold VAD instead of neural Silero VAD + Smart Turn
+    #[arg(long)]
+    energy_vad: bool,
+
+    /// Minimum peak amplitude threshold for fallback energy VAD
     #[arg(long, default_value_t = 0.01)]
     silence_threshold: f32,
 
@@ -582,12 +591,23 @@ fn run_converse(args: ConverseArgs) {
     let (text, phoneme_overrides) =
         text::preprocess_text(raw_text, args.markdown, &args.subs, args.sub_file.clone());
 
-    // Load Kokoro (~85 ms) and Whisper in parallel in-process so `voice converse`
-    // starts speaking immediately without extra startup latency.
+    // Load Kokoro (~85 ms), Whisper STT, and neural VAD (Silero v5 + Smart Turn v3.2)
+    // in parallel so `voice converse` starts speaking immediately and opens the
+    // mic with zero extra model-load delay.
     let tts_handle = std::thread::spawn(|| voice_tts::load_model(MODEL_REPO));
     let stt_model_override = args.stt_model.clone();
     let stt_handle =
         std::thread::spawn(move || listen::try_load_stt_model_quiet(stt_model_override.as_deref()));
+    let use_neural_vad = !args.energy_vad;
+    let use_smart_turn = !args.no_smart_turn;
+    let max_pause_ms = args.silence_timeout;
+    let vad_handle = if use_neural_vad {
+        Some(std::thread::spawn(move || {
+            listen::try_load_neural_vad(use_smart_turn, max_pause_ms)
+        }))
+    } else {
+        None
+    };
 
     let chunks = if phoneme_overrides.is_empty() {
         voice_g2p::text_to_phoneme_chunks(&text)
@@ -644,8 +664,18 @@ fn run_converse(args: ConverseArgs) {
         }
     };
 
+    let mut neural_vad = vad_handle.and_then(|h| match h.join() {
+        Ok(Ok(detector)) => Some(detector),
+        Ok(Err(e)) => {
+            info!("Neural VAD unavailable ({e}); falling back to energy VAD.");
+            None
+        }
+        Err(_) => None,
+    });
+
     if let Some(result) = listen::listen_and_transcribe_vad(
         &mut stt_model,
+        neural_vad.as_mut(),
         args.max_duration,
         args.silence_timeout,
         args.silence_threshold,
@@ -811,6 +841,7 @@ fn stream_playback(
     use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, Player};
     use std::num::NonZero;
 
+    listen::wait_for_stable_output_rate();
     let mut stream = DeviceSinkBuilder::open_default_sink().expect("Failed to open audio output");
     stream.log_on_drop(false);
     let player = Player::connect_new(stream.mixer());

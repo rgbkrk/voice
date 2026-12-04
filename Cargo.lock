@@ -3831,6 +3831,7 @@ dependencies = [
  "voice-g2p",
  "voice-stt",
  "voice-tts",
+ "voice-vad",
 ]
 
 [[package]]
@@ -3895,6 +3896,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "voice-kokoro",
+]
+
+[[package]]
+name = "voice-vad"
+version = "0.1.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "hf-hub",
+ "hound",
+ "safetensors 0.8.0",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

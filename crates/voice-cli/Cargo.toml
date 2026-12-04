@@ -27,6 +27,7 @@ voice-tts = { version = "0.3.0", path = "../voice-tts" }
 candle-core = { workspace = true }
 voice-g2p = { version = "0.2.2", path = "../voice-g2p" }
 voice-stt = { version = "0.3.0", path = "../voice-stt" }
+voice-vad = { version = "0.1.0", path = "../voice-vad" }
 voice-audio = { version = "0.2.0", path = "../voice-audio" }
 clap = { version = "4", features = ["derive"] }
 rodio = { version = "0.22", features = ["experimental"] }

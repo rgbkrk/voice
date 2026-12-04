@@ -181,6 +181,9 @@ struct Session {
     voice_cache: HashMap<String, candle_core::Tensor>,
     /// Lazily-loaded STT model (only initialized on first `listen` call).
     stt_model: Option<voice_stt::WhisperModel>,
+    /// Lazily-loaded Silero VAD v5 + Smart Turn v3.2 detector.
+    vad_detector: Option<listen::NeuralVad>,
+    vad_attempted: bool,
 }
 
 impl Session {
@@ -240,6 +243,8 @@ pub fn run(config: ServerConfig) {
         phoneme_overrides,
         voice_cache,
         stt_model: None,
+        vad_detector: None,
+        vad_attempted: false,
     };
 
     let mut stdout = io::stdout();
@@ -459,12 +464,26 @@ fn handle_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> 
         }
     }
 
+    if !session.vad_attempted {
+        session.vad_attempted = true;
+        match listen::try_load_neural_vad(true, silence_timeout) {
+            Ok(detector) => session.vad_detector = Some(detector),
+            Err(e) => {
+                if !QUIET.load(Ordering::Relaxed) {
+                    eprintln!("Neural VAD unavailable ({e}); using energy VAD.");
+                }
+            }
+        }
+    }
+
     let stt_model = session.stt_model.as_mut().unwrap();
+    let vad_detector = session.vad_detector.as_mut();
 
     let started = Instant::now();
 
     let result = listen::listen_and_transcribe_vad(
         stt_model,
+        vad_detector,
         max_duration,
         silence_timeout,
         threshold,
@@ -501,17 +520,14 @@ fn handle_speak(
 
     let speed = p.speed.unwrap_or(session.speed);
 
-    // Determine which voice to use
-    let voice_ref: *const candle_core::Tensor = if let Some(ref name) = p.voice {
-        session.get_voice(name).map_err(RpcErr::invalid_params)? as *const _
+    let voice = if let Some(ref name) = p.voice {
+        session
+            .get_voice(name)
+            .map_err(RpcErr::invalid_params)?
+            .clone()
     } else {
-        &session.voice as *const _
+        session.voice.clone()
     };
-    // SAFETY: voice_ref points into session.voice or session.voice_cache,
-    // both of which live for the duration of this call. We use a raw pointer
-    // to avoid borrow-checker conflicts with the mutable session borrow for
-    // the model below.
-    let voice = unsafe { &*voice_ref };
 
     // Resolve phoneme chunks
     let chunks: Vec<String> = if let Some(ref phonemes) = p.phonemes {
@@ -543,7 +559,7 @@ fn handle_speak(
     // Generate and play
     let detail_full = p.detail == Detail::Full;
     let started = Instant::now();
-    stream_chunks(session, stdout, voice, &chunks, speed, detail_full)?;
+    stream_chunks(session, stdout, &voice, &chunks, speed, detail_full)?;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let mut result = serde_json::json!({
@@ -607,6 +623,7 @@ fn stream_chunks(
 ) -> Result<(), RpcErr> {
     use rodio::{buffer::SamplesBuffer, DeviceSinkBuilder, Player};
 
+    listen::wait_for_stable_output_rate();
     let mut stream =
         DeviceSinkBuilder::open_default_sink().map_err(|e| RpcErr::internal(e.to_string()))?;
     stream.log_on_drop(false);

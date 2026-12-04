@@ -209,26 +209,26 @@ fn live_silero_and_smart_turn_accuracy_and_speed() {
         let (pause_ms, prob) = completed_at.expect("complete_1 should trigger TurnComplete");
         println!("Streaming complete_1: stopped in {pause_ms} ms (p={prob:?})");
         assert!(
-            pause_ms <= 500,
-            "expected fast stop <= 500 ms on completed turn, got {pause_ms} ms"
+            pause_ms <= 900,
+            "expected stop <= 900 ms on completed turn, got {pause_ms} ms"
         );
         assert!(prob.unwrap_or(0.0) > 0.8);
 
-        // (c) Incomplete thought + 600 ms thinking pause MUST stay open, then finish on complete_2!
+        // (c) Incomplete thought + 900 ms thinking pause MUST stay open, then finish on complete_2!
         detector.reset().unwrap();
         let mut thinking_stream = read_wav_16k("/tmp/vad_fixtures/incomplete_1.wav");
-        thinking_stream.extend(vec![0.0f32; 9_600]); // 600 ms mid-thought pause
+        thinking_stream.extend(vec![0.0f32; 14_400]); // 900 ms mid-thought pause
         for chunk in thinking_stream.chunks(400) {
             let act = detector.push_samples_16khz(chunk).unwrap();
             assert!(
                 !matches!(act, EndpointAction::TurnComplete { .. }),
-                "prematurely cut off mid-thought speaker during 600ms pause: {act:?}"
+                "prematurely cut off mid-thought speaker during 900ms pause: {act:?}"
             );
         }
-        println!("Streaming incomplete_1 + 600ms pause: correctly held mic open!");
+        println!("Streaming incomplete_1 + 900ms pause: correctly held mic open!");
 
         let mut finish_stream = read_wav_16k("/tmp/vad_fixtures/complete_2.wav");
-        finish_stream.extend(vec![0.0f32; 16_000]);
+        finish_stream.extend(vec![0.0f32; 20_000]);
         let mut finished = None;
         for chunk in finish_stream.chunks(400) {
             if let EndpointAction::TurnComplete {
@@ -242,7 +242,7 @@ fn live_silero_and_smart_turn_accuracy_and_speed() {
         }
         let (pause_ms, prob) = finished.expect("should finish after complete_2");
         println!("Streaming resumed complete_2: stopped in {pause_ms} ms (p={prob:?})");
-        assert!(pause_ms <= 500);
+        assert!(pause_ms <= 900);
 
         // (d) Silero speech_bounds trims 1.5s leading + 1.5s trailing silence cleanly.
         let speech = read_wav_16k("/tmp/vad_fixtures/complete_2.wav");

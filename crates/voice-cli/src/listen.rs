@@ -51,7 +51,11 @@ pub type NeuralVad = voice_vad::TurnEndpointDetector<voice_vad::SileroVad, voice
 ///
 /// Returns `Err` if weights cannot be loaded (e.g. offline first run) so callers
 /// can fall back cleanly to energy-threshold VAD.
-pub fn try_load_neural_vad(use_smart_turn: bool, max_pause_ms: u64) -> Result<NeuralVad, String> {
+pub fn try_load_neural_vad(
+    use_smart_turn: bool,
+    pause_ms: u64,
+    max_pause_ms: u64,
+) -> Result<NeuralVad, String> {
     let silero =
         voice_vad::SileroVad::load_default().map_err(|e| format!("Silero VAD load failed: {e}"))?;
     let turn = if use_smart_turn {
@@ -69,6 +73,7 @@ pub fn try_load_neural_vad(use_smart_turn: bool, max_pause_ms: u64) -> Result<Ne
     };
 
     let config = voice_vad::EndpointConfig {
+        smart_turn_pause_ms: pause_ms,
         max_pause_ms,
         ..Default::default()
     };

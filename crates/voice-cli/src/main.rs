@@ -165,9 +165,13 @@ struct ConverseArgs {
     #[arg(long, default_value_t = 60_000)]
     max_duration: u64,
 
+    /// Pause duration after speech before Smart Turn checks if your turn is complete, in milliseconds
+    #[arg(long, default_value_t = 750)]
+    turn_pause: u64,
+
     /// Maximum silence ceiling after speech before stopping, in milliseconds
-    /// (with Smart Turn enabled, completed turns stop in ~320 ms automatically)
-    #[arg(long, default_value_t = 2_200)]
+    /// (held open up to this limit when Smart Turn detects an unfinished thought)
+    #[arg(long, default_value_t = 2_500)]
     silence_timeout: u64,
 
     /// Disable Smart Turn v3 semantic end-of-turn detection (use Silero VAD + fixed silence timeout)
@@ -600,10 +604,11 @@ fn run_converse(args: ConverseArgs) {
         std::thread::spawn(move || listen::try_load_stt_model_quiet(stt_model_override.as_deref()));
     let use_neural_vad = !args.energy_vad;
     let use_smart_turn = !args.no_smart_turn;
+    let turn_pause_ms = args.turn_pause;
     let max_pause_ms = args.silence_timeout;
     let vad_handle = if use_neural_vad {
         Some(std::thread::spawn(move || {
-            listen::try_load_neural_vad(use_smart_turn, max_pause_ms)
+            listen::try_load_neural_vad(use_smart_turn, turn_pause_ms, max_pause_ms)
         }))
     } else {
         None

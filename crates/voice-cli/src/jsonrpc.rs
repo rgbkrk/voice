@@ -466,7 +466,7 @@ fn handle_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> 
 
     if !session.vad_attempted {
         session.vad_attempted = true;
-        match listen::try_load_neural_vad(true, silence_timeout) {
+        match listen::try_load_neural_vad(true, 750, silence_timeout) {
             Ok(detector) => session.vad_detector = Some(detector),
             Err(e) => {
                 if !QUIET.load(Ordering::Relaxed) {

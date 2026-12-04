@@ -14,14 +14,18 @@ pub struct EndpointConfig {
     pub speech_end_threshold: f32,
     /// Consecutive speech frames required to confirm speech onset (default: 2 = 64 ms).
     pub min_speech_frames: usize,
-    /// Pause duration after speech before invoking Smart Turn (default: 300 ms).
+    /// Pause duration after speech before invoking Smart Turn (default: 750 ms).
+    ///
+    /// Long enough for a natural inter-sentence breath (~400-600 ms) so
+    /// multi-sentence replies aren't cut off, while still stopping twice as
+    /// fast as a fixed 1.5s silence timer once the turn is finished.
     pub smart_turn_pause_ms: u64,
     /// Maximum pause duration after speech before forcing stop even if Smart Turn
-    /// considers the thought incomplete (default: 2200 ms).
+    /// considers the thought incomplete (default: 2500 ms).
     pub max_pause_ms: u64,
     /// Minimum probability from Smart Turn v3 to treat the turn as finished (default: 0.50).
     pub turn_complete_threshold: f32,
-    /// Re-check interval if Smart Turn predicted incomplete and silence continues (default: 350 ms).
+    /// Re-check interval if Smart Turn predicted incomplete and silence continues (default: 400 ms).
     pub smart_turn_recheck_ms: u64,
 }
 
@@ -31,10 +35,10 @@ impl Default for EndpointConfig {
             speech_start_threshold: 0.50,
             speech_end_threshold: 0.35,
             min_speech_frames: 2,
-            smart_turn_pause_ms: 300,
-            max_pause_ms: 2_200,
+            smart_turn_pause_ms: 750,
+            max_pause_ms: 2_500,
             turn_complete_threshold: 0.50,
-            smart_turn_recheck_ms: 350,
+            smart_turn_recheck_ms: 400,
         }
     }
 }
@@ -305,9 +309,9 @@ mod tests {
 
     #[test]
     fn stops_fast_when_smart_turn_predicts_complete() {
-        // 5 speech frames (160 ms) then 12 silence frames (384 ms).
+        // 5 speech frames (160 ms) then 24 silence frames (768 ms).
         let mut probs = vec![0.9; 5];
-        probs.extend(vec![0.05; 12]);
+        probs.extend(vec![0.05; 24]);
         let vad = ScriptedVad { probs, idx: 0 };
         let turn = FixedTurn {
             prob: 0.92,
@@ -315,15 +319,15 @@ mod tests {
         };
         let mut det = TurnEndpointDetector::new(vad, Some(turn), EndpointConfig::default());
 
-        let audio = vec![0.0f32; 17 * SILERO_FRAME_SAMPLES];
+        let audio = vec![0.0f32; 29 * SILERO_FRAME_SAMPLES];
         let action = det.push_samples_16khz(&audio).unwrap();
         match action {
             EndpointAction::TurnComplete {
                 pause_ms,
                 turn_probability,
             } => {
-                // 300 ms / 32 ms = 10 frames = 320 ms.
-                assert_eq!(pause_ms, 320);
+                // 750 ms / 32 ms = 24 frames = 768 ms.
+                assert_eq!(pause_ms, 768);
                 assert_eq!(turn_probability, Some(0.92));
             }
             other => panic!("expected fast TurnComplete, got {other:?}"),
@@ -332,9 +336,9 @@ mod tests {
 
     #[test]
     fn holds_open_on_incomplete_turn_until_max_pause() {
-        // 5 speech frames + 20 silence frames (640 ms < 2200 ms max_pause).
+        // 5 speech frames + 28 silence frames (896 ms < 2500 ms max_pause).
         let mut probs = vec![0.9; 5];
-        probs.extend(vec![0.05; 20]);
+        probs.extend(vec![0.05; 28]);
         let vad = ScriptedVad { probs, idx: 0 };
         let turn = FixedTurn {
             prob: 0.12,
@@ -348,7 +352,7 @@ mod tests {
             EndpointAction::SpeechStarted
         );
 
-        let pause = vec![0.0f32; 20 * SILERO_FRAME_SAMPLES];
+        let pause = vec![0.0f32; 28 * SILERO_FRAME_SAMPLES];
         let action = det.push_samples_16khz(&pause).unwrap();
         assert!(
             matches!(
@@ -362,8 +366,8 @@ mod tests {
             "incomplete turn must hold mic open, got {action:?}"
         );
 
-        // Feeding remaining silence past max_pause_ms (2200 ms = 69 frames) eventually stops.
-        let more_silence = vec![0.0f32; 55 * SILERO_FRAME_SAMPLES];
+        // Feeding remaining silence past max_pause_ms (2500 ms = 79 frames) eventually stops.
+        let more_silence = vec![0.0f32; 60 * SILERO_FRAME_SAMPLES];
         let action = det.push_samples_16khz(&more_silence).unwrap();
         assert!(
             matches!(action, EndpointAction::TurnComplete { .. }),

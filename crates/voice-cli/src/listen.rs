@@ -40,8 +40,8 @@ const HFP_CLASS_MAX_HZ: u32 = 24_000;
 /// Maximum wait for live PCM samples to start arriving after opening a mic.
 const MIC_READY_TIMEOUT_MS: u64 = 1_500;
 /// Extra Bluetooth SCO settle time when the mic opens in the HFP rate band.
-const HFP_SETTLE_MS: u64 = 200;
-/// Echo decay window after the ready ding before clearing the pre-speech buffer.
+const HFP_SETTLE_MS: u64 = 40;
+/// Echo decay window after the ready ding for legacy energy-threshold VAD.
 const DING_ECHO_TAIL_MS: u64 = 80;
 
 /// Neural VAD + semantic turn detector used for interactive listening.
@@ -336,6 +336,14 @@ fn play_ding() {
     }
 }
 
+fn play_ding_async() {
+    std::thread::spawn(play_ding);
+}
+
+fn play_dong_async() {
+    std::thread::spawn(play_dong);
+}
+
 /// Play two ascending blips to signal that listening has stopped.
 ///
 /// Uses custom stop sound if configured, otherwise synthesizes two quick
@@ -463,17 +471,17 @@ impl WarmMic {
         Ok(mic)
     }
 
-    /// Block until at least ~100 ms of PCM samples have arrived from the input
-    /// stream (bounded by `MIC_READY_TIMEOUT_MS`), plus a brief Bluetooth HFP
-    /// settle pause when running in the `<= 24 kHz` HFP rate band.
+    /// Block until live PCM frames (~32 ms) have arrived from the input stream
+    /// (bounded by `MIC_READY_TIMEOUT_MS`), plus a short Bluetooth HFP settle
+    /// pause when running in the `<= 24 kHz` HFP rate band.
     pub fn wait_until_live(&self) {
-        let target_samples = (self.sample_rate as usize / 10).max(160); // ~100 ms
+        let target_samples = (self.sample_rate as usize / 30).max(160); // ~33 ms
         let deadline = Instant::now() + Duration::from_millis(MIC_READY_TIMEOUT_MS);
         while Instant::now() < deadline && !INTERRUPTED.load(Ordering::Relaxed) {
             if self.buffer.lock().unwrap().len() >= target_samples {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(15));
         }
 
         if self.sample_rate <= HFP_CLASS_MAX_HZ && !INTERRUPTED.load(Ordering::Relaxed) {
@@ -500,19 +508,25 @@ impl WarmMic {
     /// Record with neural Silero VAD v5 + optional Smart Turn v3.2 semantic
     /// end-of-turn detection using this already-ready warm mic.
     ///
-    /// Plays the ready ding *after* the mic is live, requires zero noise-floor
-    /// calibration delay, ignores ambient hum/clicks, and stops in ~320 ms on
-    /// completed turns while holding open on mid-thought pauses.
+    /// Plays the ready ding asynchronously *without* clearing speech captured
+    /// while the user speaks early (Silero VAD v5 scores the 880 Hz pure sine
+    /// chime at <0.01, so the chime does not false-trigger speech detection).
+    /// When `clear_stale` is true (reused persistent MCP mic), clears audio from
+    /// prior turns before firing the ding.
     pub fn record_neural_vad(
         &self,
         detector: &mut NeuralVad,
         max_duration_ms: u64,
+        clear_stale: bool,
     ) -> Result<(Vec<f32>, u32), String> {
         detector
             .reset()
             .map_err(|e| format!("VAD reset failed: {e}"))?;
 
-        self.signal_ready_and_clear();
+        if clear_stale {
+            self.clear();
+        }
+        play_ding_async();
         if !QUIET.load(Ordering::Relaxed) {
             eprintln!("Listening ({}Hz, neural VAD)...", self.sample_rate);
         }
@@ -577,7 +591,7 @@ impl WarmMic {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        play_dong();
+        play_dong_async();
 
         if !detector.speech_detected() {
             return Ok((Vec::new(), self.sample_rate));
@@ -1592,7 +1606,7 @@ pub fn listen_and_transcribe_vad(
         }
     };
 
-    listen_and_transcribe_vad_warm(
+    listen_and_transcribe_vad_inner(
         model,
         &warm_mic,
         neural_vad,
@@ -1601,6 +1615,7 @@ pub fn listen_and_transcribe_vad(
         silence_threshold,
         noise_multiplier,
         calibration_ms,
+        false,
     )
 }
 
@@ -1611,15 +1626,40 @@ pub fn listen_and_transcribe_vad(
 pub fn listen_and_transcribe_vad_warm(
     model: &mut voice_stt::WhisperModel,
     warm_mic: &WarmMic,
-    mut neural_vad: Option<&mut NeuralVad>,
+    neural_vad: Option<&mut NeuralVad>,
     max_duration_ms: u64,
     silence_timeout_ms: u64,
     silence_threshold: f32,
     noise_multiplier: f32,
     calibration_ms: u64,
 ) -> Option<voice_stt::TranscribeResult> {
+    listen_and_transcribe_vad_inner(
+        model,
+        warm_mic,
+        neural_vad,
+        max_duration_ms,
+        silence_timeout_ms,
+        silence_threshold,
+        noise_multiplier,
+        calibration_ms,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn listen_and_transcribe_vad_inner(
+    model: &mut voice_stt::WhisperModel,
+    warm_mic: &WarmMic,
+    mut neural_vad: Option<&mut NeuralVad>,
+    max_duration_ms: u64,
+    silence_timeout_ms: u64,
+    silence_threshold: f32,
+    noise_multiplier: f32,
+    calibration_ms: u64,
+    clear_stale: bool,
+) -> Option<voice_stt::TranscribeResult> {
     let recorded = if let Some(detector) = neural_vad.as_deref_mut() {
-        warm_mic.record_neural_vad(detector, max_duration_ms)
+        warm_mic.record_neural_vad(detector, max_duration_ms, clear_stale)
     } else {
         warm_mic.record_vad(
             max_duration_ms,

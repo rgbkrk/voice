@@ -56,7 +56,7 @@ fn live_silero_and_smart_turn_accuracy_and_speed() {
         "silence triggered Silero VAD: {max_silence_prob}"
     );
 
-    // 2. Low-level ambient noise / hum (60 Hz + low white noise) must stay below speech threshold.
+    // 2. Low-level ambient noise / hum (60 Hz) and pure 880 Hz ready-ding chime must stay below speech threshold.
     let hum: Vec<f32> = (0..16_000)
         .map(|i| {
             let t = i as f32 / 16_000.0;
@@ -69,6 +69,21 @@ fn live_silero_and_smart_turn_accuracy_and_speed() {
     assert!(
         max_hum_prob < 0.35,
         "60Hz hum triggered Silero VAD: {max_hum_prob}"
+    );
+
+    let ding_len = 16_000 * 150 / 1_000;
+    let mut ding = vec![0.0f32; 8_000];
+    for (i, s) in ding.iter_mut().take(ding_len).enumerate() {
+        let t = i as f32 / 16_000.0;
+        let env = (std::f32::consts::PI * i as f32 / ding_len as f32).sin() * 0.15;
+        *s = (2.0 * std::f32::consts::PI * 880.0 * t).sin() * env;
+    }
+    let ding_probs = silero.frame_probabilities(&ding).unwrap();
+    let max_ding_prob = ding_probs.iter().copied().fold(0.0f32, f32::max);
+    println!("Silero on 880Hz ready ding: max_prob={max_ding_prob:.4}");
+    assert!(
+        max_ding_prob < 0.35,
+        "880Hz ready ding triggered Silero VAD: {max_ding_prob}"
     );
 
     // 3. Load Smart Turn v3.2 on default device (Metal on macOS, CPU on Linux) and benchmark.

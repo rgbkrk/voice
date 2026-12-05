@@ -880,6 +880,18 @@ fn stream_playback(
         }
     }
 
+    // Append a short silence tail so Bluetooth A2DP/HFP output buffers finish
+    // draining the final syllable before `stream` drops.
+    if total_samples > 0 && !interrupted() {
+        let tail_samples = (sample_rate as usize) * 150 / 1000;
+        total_samples += tail_samples;
+        player.append(SamplesBuffer::new(
+            channels,
+            rate,
+            vec![0.0f32; tail_samples],
+        ));
+    }
+
     let expected_secs = total_samples as f32 / sample_rate.max(1) as f32;
     let deadline =
         Instant::now() + Duration::from_secs_f32((expected_secs * 1.35 + 5.0).clamp(5.0, 600.0));

@@ -39,8 +39,10 @@ const MIC_OPEN_TIMEOUT_MS: u64 = 8_000;
 const HFP_CLASS_MAX_HZ: u32 = 24_000;
 /// Maximum wait for live PCM samples to start arriving after opening a mic.
 const MIC_READY_TIMEOUT_MS: u64 = 1_500;
-/// Extra Bluetooth SCO settle time when the mic opens in the HFP rate band.
-const HFP_SETTLE_MS: u64 = 40;
+/// AirPods / Bluetooth HFP speaker DAC stays muted for ~500-600 ms after an
+/// A2DP → HFP profile switch. Delay the ready ding by this window on HFP mics
+/// while already capturing speech (and skip the ding if speech starts first).
+const HFP_DING_DELAY_MS: u64 = 550;
 /// Echo decay window after the ready ding for legacy energy-threshold VAD.
 const DING_ECHO_TAIL_MS: u64 = 80;
 
@@ -268,37 +270,64 @@ pub struct SegmentResult {
 
 // ── Ding sound ─────────────────────────────────────────────────────────
 
-/// Generate the default ding samples: short 880Hz sine with exponential decay.
-/// Stereo (both ears) with a short silence tail to prevent clipping.
+/// Generate the default ding samples: crisp 880Hz sine chime at 24 kHz mono
+/// (matching Kokoro TTS and Bluetooth HFP native format so rodio needs no
+/// stereo-to-mono or 44.1→24 kHz conversion).
 fn synth_ding_samples() -> (Vec<f32>, u32, u16) {
-    let sample_rate = 44100u32;
-    let duration_ms = 120;
-    let tail_ms = 20; // silence tail so the player doesn't cut the last samples
-    let decay = 0.03f32;
-    let volume = 0.20f32;
+    let sample_rate = 24_000u32;
+    let duration_ms = 160;
+    let tail_ms = 20;
+    let decay = 0.065f32;
+    let volume = 0.35f32;
     let num_samples = sample_rate as usize * duration_ms / 1000;
     let tail_samples = sample_rate as usize * tail_ms / 1000;
 
-    // Stereo: L R L R ...
-    let mut samples = Vec::with_capacity((num_samples + tail_samples) * 2);
+    let mut samples = Vec::with_capacity(num_samples + tail_samples);
     for i in 0..num_samples {
         let t = i as f32 / sample_rate as f32;
         let envelope = (-t / decay).exp() * volume;
         let s = (2.0 * std::f32::consts::PI * 880.0 * t).sin() * envelope;
-        samples.push(s); // L
-        samples.push(s); // R
+        samples.push(s);
     }
-    // Silence tail
-    samples.extend(std::iter::repeat_n(0.0f32, tail_samples * 2));
-    (samples, sample_rate, 2)
+    samples.extend(std::iter::repeat_n(0.0f32, tail_samples));
+    (samples, sample_rate, 1)
+}
+
+fn open_default_sink_with_retry() -> Result<rodio::MixerDeviceSink, String> {
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match DeviceSinkBuilder::open_default_sink() {
+            Ok(mut stream) => {
+                stream.log_on_drop(false);
+                return Ok(stream);
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 3 && !INTERRUPTED.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Play a sound on the default output device. Blocks until playback finishes.
+///
+/// Pads with a short lead-in and drain tail (larger when the output device is
+/// in the Bluetooth HFP rate band `<= 24 kHz`) so CoreAudio / Bluetooth SCO
+/// hardware buffers finish playing the chime before `MixerDeviceSink` drops.
 fn play_sound(samples: &[f32], sample_rate: u32, channels: u16) {
-    let Ok(mut stream) = DeviceSinkBuilder::open_default_sink() else {
-        return;
+    let is_hfp = default_output_rate().is_some_and(|r| r <= HFP_CLASS_MAX_HZ);
+    let stream = match open_default_sink_with_retry() {
+        Ok(s) => s,
+        Err(e) => {
+            if !QUIET.load(Ordering::Relaxed) {
+                eprintln!("Warning: could not play audio cue: {e}");
+            }
+            return;
+        }
     };
-    stream.log_on_drop(false);
     let player = Player::connect_new(stream.mixer());
 
     let Some(ch) = NonZero::new(channels) else {
@@ -307,15 +336,36 @@ fn play_sound(samples: &[f32], sample_rate: u32, channels: u16) {
     let Some(rate) = NonZero::new(sample_rate) else {
         return;
     };
-    player.append(SamplesBuffer::new(ch, rate, samples.to_vec()));
 
-    let expected_secs = samples.len() as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
+    let lead_ms: usize = if is_hfp { 120 } else { 20 };
+    let drain_ms: usize = if is_hfp { 260 } else { 100 };
+    let lead_samples = (sample_rate as usize * lead_ms / 1000) * channels as usize;
+    let drain_samples = (sample_rate as usize * drain_ms / 1000) * channels as usize;
+
+    let mut padded = Vec::with_capacity(lead_samples + samples.len() + drain_samples);
+    padded.extend(std::iter::repeat_n(0.0f32, lead_samples));
+    padded.extend_from_slice(samples);
+    padded.extend(std::iter::repeat_n(0.0f32, drain_samples));
+
+    let total_len = padded.len();
+    let started = Instant::now();
+    player.append(SamplesBuffer::new(ch, rate, padded));
+
+    let expected_secs = total_len as f32 / (sample_rate.max(1) as f32 * channels.max(1) as f32);
     let deadline = Instant::now() + Duration::from_secs_f32((expected_secs + 2.0).clamp(2.0, 35.0));
     while !player.empty() && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     if !player.empty() {
         player.stop();
+    }
+    if std::env::var_os("VOICE_DEBUG_AUDIO").is_some() {
+        eprintln!(
+            "audio cue: is_hfp={is_hfp} out_rate={:?} src={sample_rate}Hz/{channels}ch expected={:.0}ms elapsed={:.0}ms",
+            default_output_rate(),
+            expected_secs * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -341,59 +391,39 @@ fn play_ding() {
     }
 }
 
-fn play_ding_async() {
-    std::thread::spawn(play_ding);
-}
-
-fn play_dong_async() {
-    std::thread::spawn(play_dong);
-}
-
 /// Play two ascending blips to signal that listening has stopped.
 ///
 /// Uses custom stop sound if configured, otherwise synthesizes two quick
-/// sine blips — C5 (523Hz) then E5 (659Hz) — each with a smooth
-/// sine-shaped envelope and a short gap between them. Feels like a
-/// positive "got it" confirmation.
-/// Generate the default dong samples: two ascending blips (C5 → E5).
-/// Stereo (both ears) with a silence tail to prevent clipping.
+/// sine blips — C5 (523Hz) then E5 (659Hz) — at 24 kHz mono.
 fn synth_dong_samples() -> (Vec<f32>, u32, u16) {
-    let sample_rate = 44100u32;
+    let sample_rate = 24_000u32;
     let pi2 = 2.0 * std::f32::consts::PI;
-    let volume = 0.10f32;
+    let volume = 0.22f32;
     let tail_ms = 20;
 
-    let blip_samples = sample_rate as usize * 120 / 1000;
-    let gap_samples = sample_rate as usize * 60 / 1000;
+    let blip_samples = sample_rate as usize * 100 / 1000;
+    let gap_samples = sample_rate as usize * 55 / 1000;
     let tail_samples = sample_rate as usize * tail_ms / 1000;
 
-    let mut samples = Vec::with_capacity((blip_samples * 2 + gap_samples + tail_samples) * 2);
+    let mut samples = Vec::with_capacity(blip_samples * 2 + gap_samples + tail_samples);
 
-    // First blip: C5
     for i in 0..blip_samples {
         let t = i as f32 / sample_rate as f32;
         let envelope = (std::f32::consts::PI * i as f32 / blip_samples as f32).sin() * volume;
-        let s = (pi2 * 523.25 * t).sin() * envelope;
-        samples.push(s); // L
-        samples.push(s); // R
+        samples.push((pi2 * 523.25 * t).sin() * envelope);
     }
 
-    // Gap (stereo silence)
-    samples.extend(std::iter::repeat_n(0.0f32, gap_samples * 2));
+    samples.extend(std::iter::repeat_n(0.0f32, gap_samples));
 
-    // Second blip: E5
     for i in 0..blip_samples {
         let t = i as f32 / sample_rate as f32;
         let envelope = (std::f32::consts::PI * i as f32 / blip_samples as f32).sin() * volume;
-        let s = (pi2 * 659.26 * t).sin() * envelope;
-        samples.push(s); // L
-        samples.push(s); // R
+        samples.push((pi2 * 659.26 * t).sin() * envelope);
     }
 
-    // Silence tail
-    samples.extend(std::iter::repeat_n(0.0f32, tail_samples * 2));
+    samples.extend(std::iter::repeat_n(0.0f32, tail_samples));
 
-    (samples, sample_rate, 2)
+    (samples, sample_rate, 1)
 }
 
 fn play_dong() {
@@ -476,9 +506,8 @@ impl WarmMic {
         Ok(mic)
     }
 
-    /// Block until live PCM frames (~32 ms) have arrived from the input stream
-    /// (bounded by `MIC_READY_TIMEOUT_MS`), plus a short Bluetooth HFP settle
-    /// pause when running in the `<= 24 kHz` HFP rate band.
+    /// Block until live PCM frames (~33 ms) have arrived from the input stream
+    /// (bounded by `MIC_READY_TIMEOUT_MS`).
     pub fn wait_until_live(&self) {
         let target_samples = (self.sample_rate as usize / 30).max(160); // ~33 ms
         let deadline = Instant::now() + Duration::from_millis(MIC_READY_TIMEOUT_MS);
@@ -487,10 +516,6 @@ impl WarmMic {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
-        }
-
-        if self.sample_rate <= HFP_CLASS_MAX_HZ && !INTERRUPTED.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(HFP_SETTLE_MS));
         }
     }
 
@@ -531,12 +556,20 @@ impl WarmMic {
         if clear_stale {
             self.clear();
         }
-        play_ding_async();
+        // On Bluetooth HFP (<= 24 kHz), delay the start ding until AirPods'
+        // post-switch speaker mute gate lifts (~550 ms) while already listening,
+        // and skip the ding if the user starts talking first. On wired/built-in
+        // audio (or an already-warm persistent HFP mic), play the ding right away.
+        let mut ding_pending = self.sample_rate <= HFP_CLASS_MAX_HZ && !clear_stale;
+        if !ding_pending {
+            play_ding();
+        }
         if !QUIET.load(Ordering::Relaxed) {
             eprintln!("Listening ({}Hz, neural VAD)...", self.sample_rate);
         }
 
         let start_time = Instant::now();
+        let hfp_ding_at = Duration::from_millis(HFP_DING_DELAY_MS);
         let max_dur = Duration::from_millis(max_duration_ms);
         let mut cursor = 0usize;
         let mut max_vad_prob = 0.0f32;
@@ -545,6 +578,12 @@ impl WarmMic {
         loop {
             if INTERRUPTED.load(Ordering::Relaxed) {
                 break;
+            }
+            if ding_pending && start_time.elapsed() >= hfp_ding_at {
+                ding_pending = false;
+                if !detector.speech_detected() {
+                    play_ding();
+                }
             }
             if start_time.elapsed() >= max_dur {
                 if !QUIET.load(Ordering::Relaxed) {
@@ -599,7 +638,7 @@ impl WarmMic {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        play_dong_async();
+        play_dong();
 
         let samples = self.buffer.lock().unwrap().clone();
         if !detector.speech_detected() {
@@ -1016,7 +1055,7 @@ pub fn record_continuous(
         std::thread::sleep(Duration::from_millis(20));
     }
     if sample_rate <= HFP_CLASS_MAX_HZ && !INTERRUPTED.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(HFP_SETTLE_MS));
+        std::thread::sleep(Duration::from_millis(HFP_DING_DELAY_MS));
     }
     play_ding();
     if !INTERRUPTED.load(Ordering::Relaxed) {

@@ -149,6 +149,12 @@ struct SetSpeedParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct TranscribeParams {
+    /// Path to a WAV audio file to transcribe using the warm STT model.
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ListenParams {
     /// Maximum recording duration in milliseconds (default: 30000).
     max_duration_ms: Option<u64>,
@@ -376,6 +382,7 @@ fn dispatch(
     let result = match method {
         "speak" => handle_speak(session, stdout, params),
         "listen" => handle_listen(session, params),
+        "transcribe" => handle_transcribe(session, params),
         "cancel" => handle_cancel(),
         "set_voice" => handle_set_voice(session, params),
         "set_speed" => handle_set_speed(session, params),
@@ -428,6 +435,40 @@ impl RpcErr {
 fn handle_cancel() -> Result<Value, RpcErr> {
     INTERRUPTED.store(true, Ordering::SeqCst);
     Ok(serde_json::json!({"cancelled": true}))
+}
+
+fn handle_transcribe(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
+    let p: TranscribeParams =
+        serde_json::from_value(params).map_err(|e| RpcErr::invalid_params(e.to_string()))?;
+
+    // Lazily load STT model once and keep it warm across calls.
+    if session.stt_model.is_none() {
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("Loading STT model...");
+        }
+        let model = listen::try_load_stt()
+            .map_err(|e| RpcErr::internal(format!("Failed to load STT model: {e}")))?;
+        session.stt_model = Some(model);
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("STT model loaded.");
+        }
+    }
+
+    let audio = listen::load_transcription_audio(std::path::Path::new(&p.path))
+        .map_err(RpcErr::invalid_params)?;
+
+    let started = Instant::now();
+    let stt_model = session.stt_model.as_mut().unwrap();
+    let result = stt_model
+        .transcribe_audio(&audio.samples, audio.sample_rate)
+        .map_err(|e| RpcErr::internal(format!("Transcription failed: {e}")))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    Ok(serde_json::json!({
+        "text": result.text,
+        "tokens": result.tokens.len(),
+        "duration_ms": duration_ms,
+    }))
 }
 
 fn handle_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {

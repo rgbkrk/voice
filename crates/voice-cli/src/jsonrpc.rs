@@ -8,6 +8,7 @@
 //!
 //! - `speak`        — Generate and play audio from text or phonemes.
 //! - `listen`       — Record from mic (VAD auto-stop), transcribe, return text.
+//! - `transcribe`   — Transcribe an audio file using the warm Whisper STT model (non-interruptible mid-inference).
 //! - `cancel`       — Interrupt the current utterance's playback or recording.
 //! - `set_voice`    — Change the session's default voice.
 //! - `set_speed`    — Change the session's default speed.
@@ -146,6 +147,12 @@ struct SetVoiceParams {
 #[derive(Debug, Deserialize)]
 struct SetSpeedParams {
     speed: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscribeParams {
+    /// Path to a WAV audio file to transcribe using the warm STT model.
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,6 +383,7 @@ fn dispatch(
     let result = match method {
         "speak" => handle_speak(session, stdout, params),
         "listen" => handle_listen(session, params),
+        "transcribe" => handle_transcribe(session, params),
         "cancel" => handle_cancel(),
         "set_voice" => handle_set_voice(session, params),
         "set_speed" => handle_set_speed(session, params),
@@ -428,6 +436,66 @@ impl RpcErr {
 fn handle_cancel() -> Result<Value, RpcErr> {
     INTERRUPTED.store(true, Ordering::SeqCst);
     Ok(serde_json::json!({"cancelled": true}))
+}
+
+fn validate_transcribe_path(raw: &str) -> Result<&std::path::Path, RpcErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcErr::invalid_params("path must not be empty"));
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.exists() {
+        return Err(RpcErr::invalid_params(format!(
+            "file not found: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn handle_transcribe(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
+    let p: TranscribeParams =
+        serde_json::from_value(params).map_err(|e| RpcErr::invalid_params(e.to_string()))?;
+    let path = validate_transcribe_path(&p.path)?;
+
+    if interrupted() {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        return Err(RpcErr::internal("Transcription cancelled"));
+    }
+
+    // Lazily load STT model once and keep it warm across calls.
+    if session.stt_model.is_none() {
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("Loading STT model...");
+        }
+        let model = listen::try_load_stt()
+            .map_err(|e| RpcErr::internal(format!("Failed to load STT model: {e}")))?;
+        session.stt_model = Some(model);
+        if !QUIET.load(Ordering::Relaxed) {
+            eprintln!("STT model loaded.");
+        }
+    }
+
+    let audio = listen::load_transcription_audio(path).map_err(RpcErr::invalid_params)?;
+
+    if interrupted() {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        return Err(RpcErr::internal("Transcription cancelled"));
+    }
+
+    // Note: Whisper inference runs synchronously and cannot be interrupted mid-decode.
+    let started = Instant::now();
+    let stt_model = session.stt_model.as_mut().unwrap();
+    let result = stt_model
+        .transcribe_audio(&audio.samples, audio.sample_rate)
+        .map_err(|e| RpcErr::internal(format!("Transcription failed: {e}")))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    Ok(serde_json::json!({
+        "text": result.text,
+        "tokens": result.tokens.len(),
+        "duration_ms": duration_ms,
+    }))
 }
 
 fn handle_listen(session: &mut Session, params: Value) -> Result<Value, RpcErr> {
@@ -710,4 +778,32 @@ fn write_notification(stdout: &mut io::Stdout, method: &str, params: Value) {
     let json = serde_json::to_string(&msg).unwrap();
     let _ = writeln!(stdout, "{json}");
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcribe_params_requires_path() {
+        assert!(serde_json::from_value::<TranscribeParams>(Value::Null).is_err());
+        assert!(serde_json::from_value::<TranscribeParams>(serde_json::json!({})).is_err());
+        let parsed = serde_json::from_value::<TranscribeParams>(serde_json::json!({
+            "path": "/tmp/example.wav"
+        }))
+        .expect("valid params");
+        assert_eq!(parsed.path, "/tmp/example.wav");
+    }
+
+    #[test]
+    fn validate_transcribe_path_rejects_empty_and_missing() {
+        let empty_err = validate_transcribe_path("   ").unwrap_err();
+        assert_eq!(empty_err.code, INVALID_PARAMS);
+        assert!(empty_err.message.contains("empty"));
+
+        let missing_err =
+            validate_transcribe_path("/nonexistent/pi-voice-missing-file.wav").unwrap_err();
+        assert_eq!(missing_err.code, INVALID_PARAMS);
+        assert!(missing_err.message.contains("file not found"));
+    }
 }
